@@ -1,0 +1,4 @@
+{
+  "name": "usermod_v2_aws_iot",
+  "build": { "libArchive": false }
+}
