@@ -24,11 +24,17 @@ private:
   static constexpr uint32_t MQTT_TASK_STACK_SIZE = 16384;
   static constexpr UBaseType_t MQTT_TASK_PRIORITY = 1;
   static constexpr BaseType_t MQTT_TASK_CORE = 0;
+  static constexpr uint32_t MIN_SHADOW_UPDATE_INTERVAL_MS = 250;
+  static constexpr size_t MAX_SHADOW_PAYLOAD_BYTES = 400; // MQTT client buffer is 512 bytes
+  // When true, the device's local state replaces Shadow "desired" after every (re)connect.
+  // Cloud commands issued while the device was offline are intentionally dropped.
+  static constexpr bool DEVICE_STATE_WINS_ON_RECONNECT = true;
 
   struct StateSnapshot {
     uint8_t brightness;
     uint8_t color[3];
     uint8_t effect;
+    bool publishDesired;
   };
 
   struct ShadowDelta {
@@ -54,6 +60,12 @@ private:
   TaskHandle_t mqttTaskHandle = nullptr;
   unsigned long lastReconnectAttempt = 0;
   bool attemptedConnection = false;
+  // MQTT task only
+  unsigned long lastPublishMs = 0;
+  bool hasPublishedState = false;
+  StateSnapshot lastPublishedState = {};
+  // Main loop only: true while applyDelta triggers a state change
+  bool applyingDelta = false;
 
   static void mqttTaskEntry(void* context) {
     static_cast<AwsIotUsermod*>(context)->mqttTask();
@@ -123,30 +135,58 @@ private:
     }
   }
 
-  bool reportCurrentState(const StateSnapshot& snapshot) {
-    StaticJsonDocument<192> document;
-    JsonObject reported = document.createNestedObject("state").createNestedObject("reported");
-    reported["on"] = (snapshot.brightness != 0);
-    reported["bri"] = snapshot.brightness;
-    JsonArray color = reported.createNestedArray("col");
+  static void fillShadowState(JsonObject target, const StateSnapshot& snapshot) {
+    target["on"] = (snapshot.brightness != 0);
+    target["bri"] = snapshot.brightness;
+    JsonArray color = target.createNestedArray("col");
     color.add(snapshot.color[0]);
     color.add(snapshot.color[1]);
     color.add(snapshot.color[2]);
-    reported["effect"] = snapshot.effect;
+    target["effect"] = snapshot.effect;
+  }
+
+  static bool sameState(const StateSnapshot& a, const StateSnapshot& b) {
+    return a.brightness == b.brightness && a.effect == b.effect &&
+           a.color[0] == b.color[0] && a.color[1] == b.color[1] && a.color[2] == b.color[2];
+  }
+
+  // Publishes "reported" and, when requested, an identical "desired" so AWS computes no delta.
+  bool reportCurrentState(const StateSnapshot& snapshot) {
+    StaticJsonDocument<320> document;
+    JsonObject state = document.createNestedObject("state");
+    fillShadowState(state.createNestedObject("reported"), snapshot);
+    if (snapshot.publishDesired) fillShadowState(state.createNestedObject("desired"), snapshot);
+
+    if (document.overflowed()) {
+      DEBUG_PRINTLN(F("AWS IoT Shadow JSON document overflowed; update skipped."));
+      return true;
+    }
 
     String payload;
-    payload.reserve(128);
+    payload.reserve(192);
     if (serializeJson(document, payload) == 0) {
       DEBUG_PRINTLN(F("AWS IoT Shadow serialization failed."));
       return false;
     }
+    if (payload.length() > MAX_SHADOW_PAYLOAD_BYTES) {
+      DEBUG_PRINTF("AWS IoT Shadow payload too large (%u bytes); update skipped.\n",
+                   static_cast<unsigned>(payload.length()));
+      return true;
+    }
     if (payload == lastReportedPayload) return true;
+    // A reported-only update for state that is already published adds nothing
+    if (!snapshot.publishDesired && hasPublishedState && sameState(snapshot, lastPublishedState)) {
+      return true;
+    }
     if (!client.publish(shadowUpdateTopic, payload)) {
       DEBUG_PRINTLN(F("AWS IoT Shadow update publish failed."));
       return false;
     }
 
     lastReportedPayload = payload;
+    lastPublishedState = snapshot;
+    hasPublishedState = true;
+    lastPublishMs = millis();
     return true;
   }
 
@@ -154,6 +194,7 @@ private:
     lastReconnectAttempt = millis();
     attemptedConnection = true;
     lastReportedPayload = "";
+    hasPublishedState = false;
     if (!client.connect(clientId.c_str())) {
       DEBUG_PRINTLN(F("AWS IoT MQTT connection failed."));
       return false;
@@ -183,14 +224,23 @@ private:
     });
     client.begin(AWS_IOT_ENDPOINT, 8883, secureClient);
 
+    // Latest state not yet published; keeps "publishDesired" if newer snapshots replace it
+    StateSnapshot pending = {};
+    bool havePending = false;
+
     for (;;) {
       if (client.connected()) {
         client.loop();
-        StateSnapshot snapshot;
-        if (xQueueReceive(stateQueue, &snapshot, 0) == pdPASS &&
-            !reportCurrentState(snapshot)) {
-          xQueueOverwrite(stateQueue, &snapshot);
-          client.disconnect();
+        StateSnapshot incoming;
+        if (xQueueReceive(stateQueue, &incoming, 0) == pdPASS) {
+          if (havePending) incoming.publishDesired = incoming.publishDesired || pending.publishDesired;
+          pending = incoming;
+          havePending = true;
+        }
+        if (havePending &&
+            (!hasPublishedState || millis() - lastPublishMs >= MIN_SHADOW_UPDATE_INTERVAL_MS)) {
+          if (reportCurrentState(pending)) havePending = false;
+          else client.disconnect();
         }
         vTaskDelay(pdMS_TO_TICKS(10));
         continue;
@@ -212,7 +262,8 @@ private:
     }
   }
 
-  void queueCurrentState() {
+  // Local changes also publish "desired"; changes caused by applyDelta do not.
+  void queueCurrentState(bool forceDesired = false) {
     if (stateQueue == nullptr) return;
 
     StateSnapshot snapshot = {
@@ -220,8 +271,15 @@ private:
       {static_cast<uint8_t>(colPri[0]),
        static_cast<uint8_t>(colPri[1]),
        static_cast<uint8_t>(colPri[2])},
-      static_cast<uint8_t>(effectCurrent)
+      static_cast<uint8_t>(effectCurrent),
+      forceDesired || !applyingDelta
     };
+
+    // Don't lose a pending "desired" request when a newer snapshot replaces it
+    StateSnapshot queued;
+    if (!snapshot.publishDesired && xQueuePeek(stateQueue, &queued, 0) == pdPASS) {
+      snapshot.publishDesired = queued.publishDesired;
+    }
     xQueueOverwrite(stateQueue, &snapshot);
   }
 
@@ -255,7 +313,11 @@ private:
       changed = true;
     }
 
-    if (changed) colorUpdated(CALL_MODE_WS_SEND);
+    if (changed) {
+      applyingDelta = true;
+      colorUpdated(CALL_MODE_WS_SEND);
+      applyingDelta = false;
+    }
   }
 
 public:
@@ -300,7 +362,7 @@ public:
 
     uint8_t connected = 0;
     if (xQueueReceive(connectionQueue, &connected, 0) == pdPASS) {
-      queueCurrentState();
+      queueCurrentState(DEVICE_STATE_WINS_ON_RECONNECT);
     }
 
     ShadowDelta update;
