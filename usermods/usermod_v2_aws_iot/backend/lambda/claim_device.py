@@ -57,16 +57,19 @@ def lambda_handler(event, context):
     if not isinstance(reported, str) or not hmac.compare_digest(reported, code):
         return respond(403, {"error": "pairing failed"})
 
-    # The first condition makes the claim atomic: only one user can ever own a device.
+    # The first condition makes the claim atomic: only one user can ever own a device. The same epoch
+    # (a unique timestamp) goes on the device record and the owner's row; access rows and share codes
+    # only count while their epoch matches the device's, so nothing from a previous owner survives.
+    epoch = str(time.time_ns())
     try:
         ddb.transact_write_items(TransactItems=[
             {"Put": {"TableName": DEVICES_TABLE,
                      "Item": {"deviceId": {"S": device_id}, "ownerId": {"S": user_id},
-                              "claimedAt": {"N": str(int(time.time()))}},
+                              "claimedAt": {"N": epoch}},
                      "ConditionExpression": "attribute_not_exists(deviceId)"}},
             {"Put": {"TableName": ACCESS_TABLE,
                      "Item": {"userId": {"S": user_id}, "deviceId": {"S": device_id},
-                              "role": {"S": "owner"}}}},
+                              "role": {"S": "owner"}, "epoch": {"N": epoch}}}},
         ])
     except ClientError as err:
         if err.response["Error"]["Code"] == "TransactionCanceledException":

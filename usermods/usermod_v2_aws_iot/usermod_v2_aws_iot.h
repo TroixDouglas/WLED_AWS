@@ -126,9 +126,13 @@ private:
     JsonObject delta = document["state"].as<JsonObject>();
     if (delta.isNull()) return;
 
-    // Set by the claim Lambda once a customer owns this device; handled here because it is not LED state
+    // Set by the claim Lambda when a customer takes ownership (true) and by the unclaim action when the
+    // owner hands the light over (false); handled here because it is not LED state
     JsonVariant claimedValue = delta["claimed"];
-    if (claimedValue.is<bool>() && claimedValue.as<bool>()) markClaimed();
+    if (claimedValue.is<bool>()) {
+      if (claimedValue.as<bool>()) markClaimed();
+      else markUnclaimed();
+    }
 
     ShadowDelta update = {};
     JsonVariant onValue = delta["on"];
@@ -241,9 +245,11 @@ private:
     attemptedConnection = true;
     lastReportedPayload = "";
     hasPublishedState = false;
-    // A fresh connection re-sends the pairing code and the claimed acknowledgement
+    // A fresh connection re-sends the pairing code and the real claimed value. Reporting "false" matters:
+    // when desired.claimed differs from what the light reports, AWS sends the missing change, so a light
+    // that missed a claim or an unclaim while offline catches up as soon as it reconnects.
     pairingReportPending = pairingActive;
-    claimReportPending = claimed;
+    claimReportPending = true;
     if (!client.connect(clientId.c_str())) {
       DEBUG_PRINTLN(F("AWS IoT MQTT connection failed."));
       return false;
@@ -276,6 +282,22 @@ private:
     claimReportPending = true;
   }
 
+  // MQTT task only. The owner handed the light over: forget the claim and accept pairing codes again.
+  void markUnclaimed() {
+    if (claimed) {
+      if (!AwsIotCredentialStore::clearClaimed()) {
+        DEBUG_PRINTLN(F("AWS IoT could not clear the claimed flag."));
+        return;
+      }
+      claimed = false;
+    }
+    pairingCode[0] = '\0';
+    pairingActive = false;
+    pairingReportPending = false;
+    pairingClearPending = true;
+    claimReportPending = true;
+  }
+
   // MQTT task only. Publishes the pairing code (for the claim Lambda to read), removes it when it
   // expires or the device is claimed, and acknowledges the claim. Returns false if a publish failed.
   bool servicePairing() {
@@ -299,7 +321,7 @@ private:
     JsonObject reported = document.createNestedObject("state").createNestedObject("reported");
     if (pairingReportPending) reported["pairingCode"] = pairingCode;
     else if (pairingClearPending) reported["pairingCode"] = nullptr;
-    if (claimReportPending) reported["claimed"] = true;
+    if (claimReportPending) reported["claimed"] = static_cast<bool>(claimed);
 
     String payload;
     payload.reserve(160);

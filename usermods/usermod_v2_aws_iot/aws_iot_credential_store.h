@@ -132,6 +132,17 @@ namespace AwsIotCredentialStore {
     return lastError == ESP_OK;
   }
 
+  inline bool clearClaimed() {
+    nvs_handle_t handle;
+    lastError = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (lastError != ESP_OK) return false;
+    lastError = nvs_erase_key(handle, KEY_CLAIMED);
+    if (lastError == ESP_ERR_NVS_NOT_FOUND) lastError = ESP_OK;  // already unclaimed
+    if (lastError == ESP_OK) lastError = nvs_commit(handle);
+    nvs_close(handle);
+    return lastError == ESP_OK;
+  }
+
   // For example "3012 of 4032 entries used"; empty if the statistics are unavailable
   inline String describeUsage() {
     nvs_stats_t stats;

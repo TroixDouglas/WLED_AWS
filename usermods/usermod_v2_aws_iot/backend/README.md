@@ -40,6 +40,7 @@ Android app --(Cognito sign-in, JWT)--> API Gateway (HTTP API, JWT authorizer)
 | `aws/lambda_policy_*.json` | Inline permission policies for each Lambda's execution role |
 | `tools/claim_register_test.py` | Simulates a light registering with the claim certificate |
 | `tools/cognito_signin_test.py` | Signs in to Cognito and optionally calls the API with the token |
+| `tests/offline_lifecycle_test.py` | Offline test of the ownership rules (no AWS needed) |
 
 ## AWS resources (names used by the code)
 
@@ -68,9 +69,36 @@ Android app --(Cognito sign-in, JWT)--> API Gateway (HTTP API, JWT authorizer)
 | `GET /devices/{id}/members` | owner | members with emails |
 | `DELETE /devices/{id}/members/{userId}` | owner | removes a member (never the owner) |
 | `POST /devices/{id}/leave` | member | leaves |
+| `POST /devices/{id}/unclaim` | owner | hands the light over: removes the owner and all members, tells the light to accept a new owner |
 
 A signed-in user without access to a device always gets `404`, the same as for
 a device that does not exist.
+
+## Ownership epochs
+
+Every claim stamps a unique value (`claimedAt` on the device record, `epoch` on
+the owner's access row). Access rows and share codes only count while their
+epoch matches the device's current one. After an unclaim and a new claim,
+anything left from the previous owner (for example a row the cleanup missed,
+because the members index is eventually consistent) is inert, and a share code
+made by the previous owner is rejected. The unclaim itself deletes the device
+record and the access rows in one transaction.
+
+Unclaiming does not delete the light's certificate or Thing: a light's cloud
+identity belongs to the hardware, only ownership changes. A full credential
+wipe (a compromised key) is an administrator task: delete the Thing and its
+certificate in AWS and erase the light's NVS.
+
+Access rows written before epochs existed have no epoch and are treated as
+stale; claim such a light again (delete its rows in the `PeakLights-Devices`
+and `PeakLights-Access` tables first).
+
+## Tests
+
+`python3 tests/offline_lifecycle_test.py` exercises the ownership rules against
+an in-memory stand-in for DynamoDB. It does not evaluate real DynamoDB
+expressions, so the conditions in the Lambdas are only verified by hand against
+AWS.
 
 ## Security notes
 
@@ -86,8 +114,8 @@ a device that does not exist.
 ## Not done yet
 
 - Throttling on the API and a lockout after repeated wrong pairing codes.
-- Unclaim (an owner removing a light) and a reset path for a resold light.
-- A way for a light that missed `desired.claimed` while offline to learn that
-  it is claimed (the cloud record still prevents a second owner).
+- A reset path for a light that cannot reach the cloud (unclaim needs the
+  backend; WLED's own button and web factory reset do not clear the cloud
+  identity or the claimed flag).
 - The AWS free account plan expires after six months or when credits run out;
   a paid plan is needed before real customers.

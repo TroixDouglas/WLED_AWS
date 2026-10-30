@@ -11,8 +11,11 @@ from botocore.exceptions import ClientError
 
 ACCESS_TABLE = os.environ.get("ACCESS_TABLE", "PeakLights-Access")
 SHARE_TABLE = os.environ.get("SHARE_TABLE", "PeakLights-ShareCodes")
+DEVICES_TABLE = os.environ.get("DEVICES_TABLE", "PeakLights-Devices")
 USER_POOL_ID = os.environ.get("USER_POOL_ID", "")
 BY_DEVICE_INDEX = "byDevice"
+# One transaction holds at most 100 items; one of them is the device record
+MAX_UNCLAIM_ROWS = 99
 MAC_RE = re.compile(r"^[0-9A-F]{12}$")
 USER_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 STATE_KEYS = ("on", "bri", "col", "effect")
@@ -61,10 +64,25 @@ def validate_state(body):
     return body
 
 
+def claim_epoch(device_id):
+    """The current ownership epoch of a device (set when it is claimed), or None if it is unclaimed."""
+    item = ddb.get_item(TableName=DEVICES_TABLE, Key={"deviceId": {"S": device_id}},
+                        ConsistentRead=True).get("Item")
+    return item["claimedAt"]["N"] if item else None
+
+
+def is_current(item, epoch):
+    """Access rows and share codes only count for the ownership epoch they were created in. Rows left
+    over from a previous owner (for example one the unclaim cleanup missed) are therefore inert."""
+    return epoch is not None and item.get("epoch", {}).get("N") == epoch
+
+
 def get_role(user_id, device_id):
     item = ddb.get_item(TableName=ACCESS_TABLE,
                         Key={"userId": {"S": user_id}, "deviceId": {"S": device_id}}).get("Item")
-    return item["role"]["S"] if item else None
+    if not item or not is_current(item, claim_epoch(device_id)):
+        return None
+    return item["role"]["S"]
 
 
 def email_for(user_id):
@@ -79,11 +97,14 @@ def email_for(user_id):
 
 
 def list_members(device_id):
+    epoch = claim_epoch(device_id)
     result = ddb.query(TableName=ACCESS_TABLE, IndexName=BY_DEVICE_INDEX,
                        KeyConditionExpression="deviceId = :d",
                        ExpressionAttributeValues={":d": {"S": device_id}})
     members = []
     for item in result["Items"]:
+        if not is_current(item, epoch):
+            continue
         user_id = item["userId"]["S"]
         email = email_for(user_id) if USER_ID_RE.match(user_id) else None
         members.append({"userId": user_id, "email": email, "role": item["role"]["S"]})
@@ -127,7 +148,8 @@ def list_devices(user_id):
     result = ddb.query(TableName=ACCESS_TABLE,
                        KeyConditionExpression="userId = :u",
                        ExpressionAttributeValues={":u": {"S": user_id}})
-    devices = [{"deviceId": i["deviceId"]["S"], "role": i["role"]["S"]} for i in result["Items"]]
+    devices = [{"deviceId": i["deviceId"]["S"], "role": i["role"]["S"]}
+               for i in result["Items"] if is_current(i, claim_epoch(i["deviceId"]["S"]))]
     return respond(200, {"devices": devices})
 
 
@@ -161,11 +183,15 @@ def hash_code(code):
 
 
 def create_share_code(user_id, device_id):
+    epoch = claim_epoch(device_id)
+    if epoch is None:
+        return respond(404, {"error": "not found"})
     code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LENGTH))
     expires_at = int(time.time()) + CODE_TTL_SECONDS
     ddb.put_item(TableName=SHARE_TABLE,
                  Item={"codeHash": {"S": hash_code(code)}, "deviceId": {"S": device_id},
-                       "createdBy": {"S": user_id}, "expiresAt": {"N": str(expires_at)}},
+                       "createdBy": {"S": user_id}, "expiresAt": {"N": str(expires_at)},
+                       "epoch": {"N": epoch}},
                  ConditionExpression="attribute_not_exists(codeHash)")
     return respond(200, {"code": code, "expiresInSeconds": CODE_TTL_SECONDS})
 
@@ -181,26 +207,70 @@ def join_device(user_id, raw_body):
 
     key = {"codeHash": {"S": hash_code(code)}}
     item = ddb.get_item(TableName=SHARE_TABLE, Key=key, ConsistentRead=True).get("Item")
-    # DynamoDB TTL deletes lazily, so expiry has to be checked here as well
-    if not item or int(item["expiresAt"]["N"]) < time.time():
+    # DynamoDB TTL deletes lazily, so expiry has to be checked here as well. A code made by a previous
+    # owner no longer matches the device's current ownership epoch.
+    device_id = item["deviceId"]["S"] if item else ""
+    epoch = claim_epoch(device_id) if item else None
+    if not item or int(item["expiresAt"]["N"]) < time.time() or not is_current(item, epoch):
         return respond(404, {"error": "invalid or expired code"})
 
-    device_id = item["deviceId"]["S"]
     try:
-        # The condition on the access row stops a code from overwriting an existing role
+        # The condition on the access row stops a code from overwriting an existing role, and the
+        # check on the device record makes the join fail if the device is unclaimed at the same moment
         ddb.transact_write_items(TransactItems=[
             {"Delete": {"TableName": SHARE_TABLE, "Key": key,
                         "ConditionExpression": "attribute_exists(codeHash)"}},
+            {"ConditionCheck": {"TableName": DEVICES_TABLE, "Key": {"deviceId": {"S": device_id}},
+                                "ConditionExpression": "claimedAt = :e",
+                                "ExpressionAttributeValues": {":e": {"N": epoch}}}},
             {"Put": {"TableName": ACCESS_TABLE,
                      "Item": {"userId": {"S": user_id}, "deviceId": {"S": device_id},
-                              "role": {"S": "member"}},
-                     "ConditionExpression": "attribute_not_exists(userId)"}},
+                              "role": {"S": "member"}, "epoch": {"N": epoch}},
+                     # Refuses someone who already has access now, but may replace a row left by a previous owner
+                     "ConditionExpression": "attribute_not_exists(userId) OR attribute_not_exists(#ep) OR #ep <> :e",
+                     "ExpressionAttributeNames": {"#ep": "epoch"},
+                     "ExpressionAttributeValues": {":e": {"N": epoch}}}},
         ])
     except ClientError as err:
         if err.response["Error"]["Code"] == "TransactionCanceledException":
             return respond(409, {"error": "code already used or you already have access"})
         raise
     return respond(200, {"deviceId": device_id, "role": "member"})
+
+
+def unclaim_device(device_id):
+    """Hands the device back: removes the owner and all members and tells the light to accept a new owner.
+    The light keeps its certificate and Thing; only ownership changes."""
+    epoch = claim_epoch(device_id)
+    rows = ddb.query(TableName=ACCESS_TABLE, IndexName=BY_DEVICE_INDEX,
+                     KeyConditionExpression="deviceId = :d",
+                     ExpressionAttributeValues={":d": {"S": device_id}})["Items"]
+    if len(rows) > MAX_UNCLAIM_ROWS:
+        return respond(400, {"error": "too many members to remove at once"})
+
+    # Rows this query misses (the index is eventually consistent) are inert: their epoch no longer matches
+    items = [{"Delete": {"TableName": DEVICES_TABLE, "Key": {"deviceId": {"S": device_id}},
+                         "ConditionExpression": "claimedAt = :e",
+                         "ExpressionAttributeValues": {":e": {"N": epoch}}}}]
+    items += [{"Delete": {"TableName": ACCESS_TABLE,
+                          "Key": {"userId": row["userId"], "deviceId": {"S": device_id}}}} for row in rows]
+    try:
+        ddb.transact_write_items(TransactItems=items)
+    except ClientError as err:
+        if err.response["Error"]["Code"] == "TransactionCanceledException":
+            return respond(409, {"error": "the device changed while it was being removed; try again"})
+        raise
+
+    notified = True
+    try:
+        iot_data().update_thing_shadow(
+            thingName="PeakLights_" + device_id,
+            payload=json.dumps({"state": {"desired": {"claimed": False},
+                                          "reported": {"pairingCode": None}}}).encode())
+    except ClientError as err:
+        notified = False
+        print("Could not update the shadow after unclaiming:", err.response["Error"]["Code"])
+    return respond(200, {"ok": True, "lightNotified": notified})
 
 
 def lambda_handler(event, context):
@@ -229,6 +299,11 @@ def lambda_handler(event, context):
         return create_share_code(user_id, device_id)
     if route == "POST /devices/{deviceId}/leave":
         return leave_device(user_id, device_id)
+
+    if route == "POST /devices/{deviceId}/unclaim":
+        if role != "owner":
+            return respond(403, {"error": "owner only"})
+        return unclaim_device(device_id)
 
     if route in ("GET /devices/{deviceId}/members", "DELETE /devices/{deviceId}/members/{userId}"):
         if role != "owner":

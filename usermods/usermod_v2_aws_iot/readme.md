@@ -71,6 +71,11 @@ which needs proof that the customer is physically near the light:
    owner, and sets `desired.claimed = true` and clears `reported.pairingCode`.
 4. The light saves a `claimed` flag in NVS, reports `claimed: true`, and stops
    accepting pairing codes. The flag is cleared together with the credentials.
+5. When the owner hands the light over (backend `unclaim`), the backend sets
+   `desired.claimed = false`; the light clears its flag and accepts pairing
+   codes again. The light reports its real claimed value at every connect, so
+   a light that was offline during a claim or unclaim catches up when it
+   reconnects.
 
 The info page shows `AWS IoT ownership` (`unclaimed`, `pairing code set` or
 `claimed`).
