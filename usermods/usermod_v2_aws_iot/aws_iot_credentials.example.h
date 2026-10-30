@@ -33,3 +33,15 @@ REPLACE_WITH_ROTATED_DEVICE_CERTIFICATE
 REPLACE_WITH_ROTATED_DEVICE_PRIVATE_KEY
 -----END PRIVATE KEY-----
 )AWS_KEY"
+
+// Shared claim certificate, used only to register a new device (fleet provisioning by claim).
+// Optional: builds that do not provision devices can leave these out of the local file.
+#define AWS_IOT_CREDENTIAL_CLAIM_CERTIFICATE R"AWS_CLAIM_CERT(-----BEGIN CERTIFICATE-----
+REPLACE_WITH_CLAIM_CERTIFICATE
+-----END CERTIFICATE-----
+)AWS_CLAIM_CERT"
+
+#define AWS_IOT_CREDENTIAL_CLAIM_PRIVATE_KEY R"AWS_CLAIM_KEY(-----BEGIN RSA PRIVATE KEY-----
+REPLACE_WITH_CLAIM_PRIVATE_KEY
+-----END RSA PRIVATE KEY-----
+)AWS_CLAIM_KEY"

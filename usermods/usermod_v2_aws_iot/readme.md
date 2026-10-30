@@ -35,7 +35,24 @@ Developer-only build flags (never enable them in release builds):
 - `AWS_IOT_DEV_SEED_NVS`: copies the built-in credentials into NVS on the first
   boot, to exercise the storage path.
 - `AWS_IOT_DEV_DEVICE_ID="<12 hex digits>"`: replaces the MAC in the Thing name,
-  so a development board can use a different identity than its real Thing.
+  so a development board can use a different identity than its real Thing. It
+  also stores credentials in its own NVS namespace (`d_<ID>`), ignores the
+  built-in credentials, and provisions the device (see below) when no stored
+  pair exists. Use a new ID to test provisioning again. It cannot be combined
+  with `AWS_IOT_DEV_SEED_NVS`.
+
+## Provisioning (work in progress)
+
+`aws_iot_provisioner.h` implements AWS IoT fleet provisioning by claim: the
+device connects as `PeakLightsClaim_<ID>` with a shared claim certificate, asks
+AWS for a new certificate and key, registers itself through the
+`PeakLights-Template` provisioning template, saves the new pair to NVS and
+requests a WLED reboot. Add the claim pair to `aws_iot_credentials.local.h`
+(see the placeholders in `aws_iot_credentials.example.h`); never commit it.
+
+For now provisioning only runs in builds with `AWS_IOT_DEV_DEVICE_ID`. A failed
+registration leaves an unused certificate in AWS, so registration is retried at
+most three times per boot.
 
 For 4 MB flash devices, this environment uses
 `tools/WLED_ESP32_4MB_OTA_no_coredump.csv` to retain dual OTA app slots while
