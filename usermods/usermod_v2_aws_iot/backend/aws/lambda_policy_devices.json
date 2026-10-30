@@ -1,0 +1,17 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect": "Allow",
+     "Action": ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem", "dynamodb:DeleteItem"],
+     "Resource": [
+       "arn:aws:dynamodb:REGION:ACCOUNT_ID:table/PeakLights-Access",
+       "arn:aws:dynamodb:REGION:ACCOUNT_ID:table/PeakLights-Access/index/byDevice"]},
+    {"Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem"],
+     "Resource": "arn:aws:dynamodb:REGION:ACCOUNT_ID:table/PeakLights-ShareCodes"},
+    {"Effect": "Allow", "Action": ["iot:GetThingShadow", "iot:UpdateThingShadow"],
+     "Resource": "arn:aws:iot:REGION:ACCOUNT_ID:thing/PeakLights_*"},
+    {"Effect": "Allow", "Action": "iot:DescribeEndpoint", "Resource": "*"},
+    {"Effect": "Allow", "Action": "cognito-idp:ListUsers",
+     "Resource": "arn:aws:cognito-idp:REGION:ACCOUNT_ID:userpool/USER_POOL_ID"}
+  ]
+}

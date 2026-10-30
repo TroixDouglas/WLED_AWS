@@ -45,14 +45,35 @@ Developer-only build flags (never enable them in release builds):
 
 `aws_iot_provisioner.h` implements AWS IoT fleet provisioning by claim: the
 device connects as `PeakLightsClaim_<ID>` with a shared claim certificate, asks
-AWS for a new certificate and key, registers itself through the
-`PeakLights-Template` provisioning template, saves the new pair to NVS and
-requests a WLED reboot. Add the claim pair to `aws_iot_credentials.local.h`
-(see the placeholders in `aws_iot_credentials.example.h`); never commit it.
+AWS for a new certificate and key, saves them to NVS (not yet usable), registers
+itself through the `PeakLights-Template` provisioning template, and only then
+marks the saved pair as usable. A failed save therefore never leaves a
+registered Thing whose key was lost. Add the claim pair to
+`aws_iot_credentials.local.h` (see the placeholders in
+`aws_iot_credentials.example.h`); never commit it.
 
 For now provisioning only runs in builds with `AWS_IOT_DEV_DEVICE_ID`. A failed
 registration leaves an unused certificate in AWS, so registration is retried at
-most three times per boot.
+most three times per boot. After a successful registration the device carries
+on as the new identity without rebooting.
+
+## Pairing and ownership
+
+A customer takes ownership of a light through the backend's claim endpoint,
+which needs proof that the customer is physically near the light:
+
+1. The app generates a one-time code (8 to 32 letters or digits) and sends
+   `{"PeakLights":{"pair":"<code>"}}` to the light's `/json/state`. The code is
+   kept in RAM only, is never returned by the API, and is ignored once the light
+   is claimed.
+2. The light reports the code as `pairingCode` in its Shadow for 15 minutes.
+3. The claim Lambda compares it with the code the customer sends, records the
+   owner, and sets `desired.claimed = true` and clears `reported.pairingCode`.
+4. The light saves a `claimed` flag in NVS, reports `claimed: true`, and stops
+   accepting pairing codes. The flag is cleared together with the credentials.
+
+The info page shows `AWS IoT ownership` (`unclaimed`, `pairing code set` or
+`claimed`).
 
 For 4 MB flash devices, this environment uses
 `tools/WLED_ESP32_4MB_OTA_no_coredump.csv` to retain dual OTA app slots while

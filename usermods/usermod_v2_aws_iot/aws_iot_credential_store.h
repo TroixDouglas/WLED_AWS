@@ -20,6 +20,7 @@ namespace AwsIotCredentialStore {
   constexpr char KEY_CERT[] = "cert";
   constexpr char KEY_PRIVATE[] = "key";
   constexpr char KEY_READY[] = "ready";
+  constexpr char KEY_CLAIMED[] = "claimed";
   constexpr size_t MIN_PEM_LEN = 100;
   constexpr size_t MAX_PEM_LEN = 3900;  // NVS strings are limited to 4000 bytes including the terminator
 
@@ -102,12 +103,33 @@ namespace AwsIotCredentialStore {
     return stage(cert, privateKey) && commit();
   }
 
-  // Removes everything stored in this namespace
+  // Removes everything stored in this namespace, including the claimed flag
   inline void discard() {
     nvs_handle_t handle;
     if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) return;
     if (nvs_erase_all(handle) == ESP_OK) nvs_commit(handle);
     nvs_close(handle);
+  }
+
+  // The claimed flag records that a customer has taken ownership of the device, so the device
+  // stops accepting new pairing codes. It lives next to the credentials and is cleared with them.
+  inline bool isClaimed() {
+    nvs_handle_t handle;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) return false;
+    uint8_t claimed = 0;
+    bool ok = nvs_get_u8(handle, KEY_CLAIMED, &claimed) == ESP_OK && claimed == 1;
+    nvs_close(handle);
+    return ok;
+  }
+
+  inline bool setClaimed() {
+    nvs_handle_t handle;
+    lastError = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (lastError != ESP_OK) return false;
+    lastError = nvs_set_u8(handle, KEY_CLAIMED, 1);
+    if (lastError == ESP_OK) lastError = nvs_commit(handle);
+    nvs_close(handle);
+    return lastError == ESP_OK;
   }
 
   // For example "3012 of 4032 entries used"; empty if the statistics are unavailable

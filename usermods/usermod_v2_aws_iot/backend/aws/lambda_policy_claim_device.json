@@ -1,0 +1,12 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect": "Allow", "Action": "dynamodb:PutItem",
+     "Resource": [
+       "arn:aws:dynamodb:REGION:ACCOUNT_ID:table/PeakLights-Devices",
+       "arn:aws:dynamodb:REGION:ACCOUNT_ID:table/PeakLights-Access"]},
+    {"Effect": "Allow", "Action": ["iot:GetThingShadow", "iot:UpdateThingShadow"],
+     "Resource": "arn:aws:iot:REGION:ACCOUNT_ID:thing/PeakLights_*"},
+    {"Effect": "Allow", "Action": "iot:DescribeEndpoint", "Resource": "*"}
+  ]
+}

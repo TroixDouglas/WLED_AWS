@@ -1,0 +1,32 @@
+{
+  "Parameters": {
+    "SerialNumber": { "Type": "String" },
+    "AWS::IoT::Certificate::Id": { "Type": "String" }
+  },
+  "Resources": {
+    "policy_PeakLights-DevicePolicy": {
+      "Type": "AWS::IoT::Policy",
+      "Properties": { "PolicyName": "PeakLights-DevicePolicy" }
+    },
+    "certificate": {
+      "Type": "AWS::IoT::Certificate",
+      "Properties": {
+        "CertificateId": { "Ref": "AWS::IoT::Certificate::Id" },
+        "Status": "Active"
+      }
+    },
+    "thing": {
+      "Type": "AWS::IoT::Thing",
+      "OverrideSettings": {
+        "AttributePayload": "MERGE",
+        "ThingGroups": "DO_NOTHING",
+        "ThingTypeName": "REPLACE"
+      },
+      "Properties": {
+        "AttributePayload": {},
+        "ThingGroups": [],
+        "ThingName": { "Fn::Join": ["", ["PeakLights_", { "Ref": "SerialNumber" }]] }
+      }
+    }
+  }
+}

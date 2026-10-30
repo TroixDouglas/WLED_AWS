@@ -32,6 +32,11 @@ private:
   // A failed registration leaves an unused certificate in AWS, so those attempts are capped per boot
   static constexpr uint32_t PROVISION_RETRY_DELAY_MS = 60000;
   static constexpr uint8_t MAX_REGISTRATION_ATTEMPTS = 3;
+  // How long the device reports a pairing code in its Shadow for the claim Lambda to read
+  static constexpr uint32_t PAIRING_WINDOW_MS = 15UL * 60UL * 1000UL;
+  static constexpr size_t PAIRING_CODE_MIN_LEN = 8;   // must match the claim Lambda's accepted range
+  static constexpr size_t PAIRING_CODE_MAX_LEN = 32;
+  static constexpr char JSON_SECTION[] = "PeakLights";
   static constexpr uint32_t MQTT_TASK_STACK_SIZE = 16384;
   static constexpr UBaseType_t MQTT_TASK_PRIORITY = 1;
   static constexpr BaseType_t MQTT_TASK_CORE = 0;
@@ -59,6 +64,10 @@ private:
     uint8_t effect;
   };
 
+  struct PairingRequest {
+    char code[PAIRING_CODE_MAX_LEN + 1];
+  };
+
   NetworkClientSecure secureClient;
   MQTTClient client{512};
   String clientId;
@@ -73,8 +82,17 @@ private:
   volatile int8_t provisioningStatus = -1;
   // Short reason for the last provisioning failure, written by the MQTT task for the info page
   char provisioningDetail[AwsIotProvisioner::MAX_DETAIL_LEN + 1] = {};
-  // Set by the MQTT task once new credentials are saved; the main loop turns it into a safe WLED reboot
-  volatile bool rebootRequested = false;
+  // Pairing: the app hands a one-time code to the light over the local JSON API, the light reports it
+  // in its Shadow, and the claim Lambda compares it with what the customer typed.
+  QueueHandle_t pairingQueue = nullptr;
+  volatile bool claimed = false;  // persisted in NVS; set by the MQTT task, read by the web server task
+  volatile bool pairingActive = false;
+  // MQTT task only
+  char pairingCode[PAIRING_CODE_MAX_LEN + 1] = {};
+  uint32_t pairingExpiresAtMs = 0;
+  bool pairingReportPending = false;
+  bool pairingClearPending = false;
+  bool claimReportPending = false;
   String shadowUpdateTopic;
   String shadowDeltaTopic;
   String lastReportedPayload;
@@ -107,6 +125,10 @@ private:
 
     JsonObject delta = document["state"].as<JsonObject>();
     if (delta.isNull()) return;
+
+    // Set by the claim Lambda once a customer owns this device; handled here because it is not LED state
+    JsonVariant claimedValue = delta["claimed"];
+    if (claimedValue.is<bool>() && claimedValue.as<bool>()) markClaimed();
 
     ShadowDelta update = {};
     JsonVariant onValue = delta["on"];
@@ -219,6 +241,9 @@ private:
     attemptedConnection = true;
     lastReportedPayload = "";
     hasPublishedState = false;
+    // A fresh connection re-sends the pairing code and the claimed acknowledgement
+    pairingReportPending = pairingActive;
+    claimReportPending = claimed;
     if (!client.connect(clientId.c_str())) {
       DEBUG_PRINTLN(F("AWS IoT MQTT connection failed."));
       return false;
@@ -235,8 +260,63 @@ private:
     return true;
   }
 
+  // MQTT task only. Called from the delta callback, so it only records what has to be published.
+  void markClaimed() {
+    if (!claimed) {
+      if (!AwsIotCredentialStore::setClaimed()) {
+        DEBUG_PRINTLN(F("AWS IoT could not save the claimed flag."));
+        return;
+      }
+      claimed = true;
+    }
+    pairingCode[0] = '\0';
+    pairingActive = false;
+    pairingReportPending = false;
+    pairingClearPending = true;
+    claimReportPending = true;
+  }
+
+  // MQTT task only. Publishes the pairing code (for the claim Lambda to read), removes it when it
+  // expires or the device is claimed, and acknowledges the claim. Returns false if a publish failed.
+  bool servicePairing() {
+    PairingRequest request;
+    if (xQueueReceive(pairingQueue, &request, 0) == pdPASS && !claimed) {
+      strlcpy(pairingCode, request.code, sizeof(pairingCode));
+      pairingExpiresAtMs = millis() + PAIRING_WINDOW_MS;
+      pairingActive = true;
+      pairingReportPending = true;
+      pairingClearPending = false;
+    }
+    if (pairingActive && static_cast<int32_t>(millis() - pairingExpiresAtMs) >= 0) {
+      pairingCode[0] = '\0';
+      pairingActive = false;
+      pairingReportPending = false;
+      pairingClearPending = true;
+    }
+    if (!pairingReportPending && !pairingClearPending && !claimReportPending) return true;
+
+    StaticJsonDocument<192> document;
+    JsonObject reported = document.createNestedObject("state").createNestedObject("reported");
+    if (pairingReportPending) reported["pairingCode"] = pairingCode;
+    else if (pairingClearPending) reported["pairingCode"] = nullptr;
+    if (claimReportPending) reported["claimed"] = true;
+
+    String payload;
+    payload.reserve(160);
+    if (document.overflowed() || serializeJson(document, payload) == 0) return true;
+    if (!client.publish(shadowUpdateTopic, payload)) {
+      DEBUG_PRINTLN(F("AWS IoT pairing update publish failed."));
+      return false;
+    }
+    pairingReportPending = false;
+    pairingClearPending = false;
+    claimReportPending = false;
+    return true;
+  }
+
 #ifdef AWS_IOT_DEV_DEVICE_ID
-  // Never returns. Provisions the device and asks for a reboot, or gives up until the next boot.
+  // Returns once the device is provisioned and its new credentials are loaded. Otherwise it gives up
+  // (or waits) forever; a failed attempt cannot be retried safely once the Thing exists.
   void provisionUntilDone() {
     String deviceId = clientId.substring(strlen(AwsIotProvisioner::THING_NAME_PREFIX));
     uint8_t registrationAttempts = 0;
@@ -254,11 +334,22 @@ private:
       provisioningStatus = static_cast<int8_t>(result);
       DEBUG_PRINTF("AWS IoT provisioning result: %d\n", static_cast<int>(result));
 
+      if (result == AwsIotProvisioner::Result::Success) {
+        // Carry on as the new identity; no reboot, so a pairing code received meanwhile is kept
+        if (AwsIotCredentialStore::load(storedCert, storedPrivateKey)) {
+          activeCert = storedCert.c_str();
+          activePrivateKey = storedPrivateKey.c_str();
+          usingStoredCredentials = true;
+          needsProvisioning = false;
+          return;
+        }
+        provisioningStatus = static_cast<int8_t>(AwsIotProvisioner::Result::CommitFailed);
+      }
+
       // Registering a device that is already registered is refused, so only some failures can be retried
       bool finished = result == AwsIotProvisioner::Result::Success ||
                       result == AwsIotProvisioner::Result::NotConfigured ||
                       result == AwsIotProvisioner::Result::CommitFailed;
-      if (result == AwsIotProvisioner::Result::Success) rebootRequested = true;
       if (AwsIotProvisioner::leavesUnusedCertificate(result) &&
           ++registrationAttempts >= MAX_REGISTRATION_ATTEMPTS) {
         finished = true;
@@ -305,6 +396,7 @@ private:
           if (reportCurrentState(pending)) havePending = false;
           else client.disconnect();
         }
+        if (client.connected() && !servicePairing()) client.disconnect();
         vTaskDelay(pdMS_TO_TICKS(10));
         continue;
       }
@@ -383,6 +475,17 @@ private:
     }
   }
 
+  void deleteQueues() {
+    if (stateQueue != nullptr) vQueueDelete(stateQueue);
+    if (deltaQueue != nullptr) vQueueDelete(deltaQueue);
+    if (connectionQueue != nullptr) vQueueDelete(connectionQueue);
+    if (pairingQueue != nullptr) vQueueDelete(pairingQueue);
+    stateQueue = nullptr;
+    deltaQueue = nullptr;
+    connectionQueue = nullptr;
+    pairingQueue = nullptr;
+  }
+
 public:
   void setup() override {
 #ifdef AWS_IOT_DEV_DEVICE_ID
@@ -420,17 +523,15 @@ public:
     shadowDeltaTopic += clientId;
     shadowDeltaTopic += F("/shadow/update/delta");
 
+    claimed = AwsIotCredentialStore::isClaimed();
+
     stateQueue = xQueueCreate(1, sizeof(StateSnapshot));
     deltaQueue = xQueueCreate(4, sizeof(ShadowDelta));
     connectionQueue = xQueueCreate(1, sizeof(uint8_t));
-    if (stateQueue == nullptr || deltaQueue == nullptr || connectionQueue == nullptr) {
+    pairingQueue = xQueueCreate(1, sizeof(PairingRequest));
+    if (stateQueue == nullptr || deltaQueue == nullptr || connectionQueue == nullptr || pairingQueue == nullptr) {
       DEBUG_PRINTLN(F("AWS IoT task queue allocation failed; usermod disabled."));
-      if (stateQueue != nullptr) vQueueDelete(stateQueue);
-      if (deltaQueue != nullptr) vQueueDelete(deltaQueue);
-      if (connectionQueue != nullptr) vQueueDelete(connectionQueue);
-      stateQueue = nullptr;
-      deltaQueue = nullptr;
-      connectionQueue = nullptr;
+      deleteQueues();
       return;
     }
 
@@ -438,20 +539,11 @@ public:
                              this, MQTT_TASK_PRIORITY, &mqttTaskHandle,
                              MQTT_TASK_CORE) != pdPASS) {
       DEBUG_PRINTLN(F("AWS IoT MQTT task creation failed; usermod disabled."));
-      vQueueDelete(stateQueue);
-      vQueueDelete(deltaQueue);
-      vQueueDelete(connectionQueue);
-      stateQueue = nullptr;
-      deltaQueue = nullptr;
-      connectionQueue = nullptr;
+      deleteQueues();
     }
   }
 
   void loop() override {
-    if (rebootRequested) {
-      rebootRequested = false;
-      doReboot = true;
-    }
     if (connectionQueue == nullptr || deltaQueue == nullptr) return;
 
     uint8_t connected = 0;
@@ -470,6 +562,28 @@ public:
     queueCurrentState();
   }
 
+  // The app sends {"PeakLights":{"pair":"<8-32 letters or digits>"}} to /json/state. The code is only
+  // used by the claim Lambda, is never echoed back through the API, and is ignored once claimed.
+  void readFromJsonState(JsonObject& root) override {
+    if (claimed || pairingQueue == nullptr) return;
+    JsonObject section = root[JSON_SECTION];
+    if (section.isNull()) return;
+    JsonVariant pair = section["pair"];
+    if (!pair.is<const char*>()) return;
+
+    const char* code = pair.as<const char*>();
+    size_t length = strnlen(code, PAIRING_CODE_MAX_LEN + 1);
+    if (length < PAIRING_CODE_MIN_LEN || length > PAIRING_CODE_MAX_LEN) return;
+    for (size_t i = 0; i < length; i++) {
+      char c = code[i];
+      if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) return;
+    }
+
+    PairingRequest request = {};
+    memcpy(request.code, code, length);
+    xQueueOverwrite(pairingQueue, &request);
+  }
+
   void addToJsonInfo(JsonObject& root) override {
     JsonObject user = root["u"];
     if (user.isNull()) user = root.createNestedObject("u");
@@ -477,6 +591,8 @@ public:
     thing.add(clientId);
     JsonArray source = user.createNestedArray(F("AWS IoT credentials"));
     source.add(usingStoredCredentials ? F("stored") : (needsProvisioning ? F("none yet") : F("built-in")));
+    JsonArray ownership = user.createNestedArray(F("AWS IoT ownership"));
+    ownership.add(claimed ? F("claimed") : (pairingActive ? F("pairing code set") : F("unclaimed")));
     String nvsUsage = AwsIotCredentialStore::describeUsage();
     if (nvsUsage.length() > 0) {
       JsonArray nvs = user.createNestedArray(F("AWS IoT storage (NVS)"));
