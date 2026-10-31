@@ -40,6 +40,12 @@ Developer-only build flags (never enable them in release builds):
   built-in credentials, and provisions the device (see below) when no stored
   pair exists. Use a new ID to test provisioning again. It cannot be combined
   with `AWS_IOT_DEV_SEED_NVS`.
+- `AWS_IOT_DEV_SIMULATE_CRASH=1` or `=2` (with `AWS_IOT_DEV_DEVICE_ID`): stops provisioning
+  as a power loss would, after the new pair is saved (1) or after AWS accepted the
+  registration (2). Restart the board without the flag to exercise the recovery.
+- `AWS_IOT_DEV_FORGET_STORED` (only with `AWS_IOT_DEV_DEVICE_ID`): erases that
+  developer identity's stored data and stays idle for the boot, to free NVS space
+  without touching the real device's credentials.
 
 ## Provisioning (work in progress)
 
@@ -56,6 +62,17 @@ For now provisioning only runs in builds with `AWS_IOT_DEV_DEVICE_ID`. A failed
 registration leaves an unused certificate in AWS, so registration is retried at
 most three times per boot. After a successful registration the device carries
 on as the new identity without rebooting.
+
+### Interrupted provisioning
+
+The saved pair carries a progress marker. After a power loss, a pair saved
+before the registration request was sent is discarded (AWS registered nothing).
+A pair saved after the request was sent may belong to a registered Thing, so
+the light tries to connect with it (five tries, one minute apart): if AWS
+accepts it, the pair is adopted; if not, it is discarded and provisioning
+starts again. A registration with no usable reply keeps the pair for the same
+check. A light that cannot recover this way (for example a registered Thing
+whose key was lost) needs the Thing deleted in AWS and its NVS erased.
 
 ## Pairing and ownership
 

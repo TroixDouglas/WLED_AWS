@@ -16,6 +16,7 @@ namespace AwsIotProvisioner {
   constexpr char THING_NAME_PREFIX[] = "PeakLights_";
   constexpr int READ_BUFFER_BYTES = 5120;   // the CreateKeysAndCertificate reply is about 3.6 KB
   constexpr int WRITE_BUFFER_BYTES = 1024;  // the registration request is about 0.6 KB
+  constexpr int PROBE_BUFFER_BYTES = 256;   // a probe only connects and disconnects
   constexpr uint32_t REPLY_TIMEOUT_MS = 20000;
   constexpr size_t MAX_TOKEN_LEN = 2048;
   constexpr size_t MAX_LOGGED_REPLY_LEN = 200;
@@ -157,6 +158,35 @@ namespace AwsIotProvisioner {
     return true;
   }
 
+  // Developer builds can stop here to behave like a power loss: nothing more is saved or sent.
+  // Point 1 is after the pair is staged, point 2 after AWS accepted the registration.
+  inline void simulateCrash(int point) {
+#ifdef AWS_IOT_DEV_SIMULATE_CRASH
+    if (AWS_IOT_DEV_SIMULATE_CRASH == point) {
+      for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+#else
+    (void)point;
+#endif
+  }
+
+  // Tries to connect as the device with a certificate and key; true if AWS accepted the connection.
+  // Used to find out whether an interrupted registration had completed.
+  inline bool probeCredentials(const char* endpoint, const char* caCert, const char* cert,
+                               const char* privateKey, const String& thingName) {
+    NetworkClientSecure tls;
+    tls.setCACert(caCert);
+    tls.setCertificate(cert);
+    tls.setPrivateKey(privateKey);
+    tls.setTimeout(1000);
+    MQTTClient mqtt(PROBE_BUFFER_BYTES);
+    mqtt.setTimeout(1000);
+    mqtt.begin(endpoint, 8883, tls);
+    bool connected = mqtt.connect(thingName.c_str());
+    if (connected) mqtt.disconnect();
+    return connected;
+  }
+
   // The new certificate and key are saved to NVS as soon as AWS issues them and before the device
   // is registered, so a failed save never leaves a registered Thing whose key is lost. They only
   // become usable (see AwsIotCredentialStore::commit) once registration succeeded.
@@ -199,11 +229,14 @@ namespace AwsIotProvisioner {
 
     if (!mqtt.connect(claimClientId.c_str())) return Result::ConnectFailed;
 
-    // Copies AWS's explanation to the caller, drops any staged credentials, and disconnects
+    // Copies AWS's explanation to the caller, drops the staged credentials, and disconnects. When the
+    // outcome of the registration is unknown (no usable reply) the staged pair is kept, because AWS may
+    // have completed it; the caller then tries the pair before provisioning again.
     bool staged = false;
     auto fail = [&](Result result) {
       detailOut = replies.detail;
-      if (staged) AwsIotCredentialStore::discard();
+      bool outcomeUnknown = result == Result::RegisterTimeout || result == Result::RegisterBadReply;
+      if (staged && !outcomeUnknown) AwsIotCredentialStore::discard();
       mqtt.disconnect();
       return result;
     };
@@ -228,6 +261,13 @@ namespace AwsIotProvisioner {
     staged = true;
     replies.certificatePem = "";
     replies.privateKey = "";
+    simulateCrash(1);
+
+    // From here on AWS may complete the registration, so a restart has to know to try the staged pair
+    if (!AwsIotCredentialStore::setPhase(AwsIotCredentialStore::PHASE_REGISTERING)) {
+      replies.detail = String(F("could not record progress: ")) + AwsIotCredentialStore::describeLastError();
+      return fail(Result::StoreFailed);
+    }
 
     String request;
     request.reserve(replies.ownershipToken.length() + 96);
@@ -248,6 +288,7 @@ namespace AwsIotProvisioner {
     }
     if (replies.registerRejected) return fail(Result::RegisterRejected);
     if (!replies.registerAccepted) return fail(Result::RegisterBadReply);
+    simulateCrash(2);
 
     // The Thing exists now, so the staged pair must be kept even if marking it usable fails
     staged = false;

@@ -21,6 +21,10 @@ namespace AwsIotCredentialStore {
   constexpr char KEY_PRIVATE[] = "key";
   constexpr char KEY_READY[] = "ready";
   constexpr char KEY_CLAIMED[] = "claimed";
+  // Progress of a staged pair, so a restart can tell how far provisioning got
+  constexpr char KEY_PHASE[] = "phase";
+  constexpr uint8_t PHASE_STAGED = 1;       // saved; the registration request has not been sent
+  constexpr uint8_t PHASE_REGISTERING = 2;  // registration request sent; AWS may or may not have completed it
   constexpr size_t MIN_PEM_LEN = 100;
   constexpr size_t MAX_PEM_LEN = 3900;  // NVS strings are limited to 4000 bytes including the terminator
 
@@ -75,6 +79,7 @@ namespace AwsIotCredentialStore {
     lastError = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
     if (lastError != ESP_OK) return false;
     lastError = nvs_set_u8(handle, KEY_READY, 0);
+    if (lastError == ESP_OK) lastError = nvs_set_u8(handle, KEY_PHASE, PHASE_STAGED);
     if (lastError == ESP_OK) lastError = nvs_set_str(handle, KEY_CERT, cert);
     if (lastError == ESP_OK) lastError = nvs_set_str(handle, KEY_PRIVATE, privateKey);
     if (lastError == ESP_OK) lastError = nvs_commit(handle);
@@ -88,15 +93,52 @@ namespace AwsIotCredentialStore {
     return lastError == ESP_OK;
   }
 
-  // Marks the staged pair as usable
+  // Records that the registration request is about to be sent
+  inline bool setPhase(uint8_t phase) {
+    nvs_handle_t handle;
+    lastError = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (lastError != ESP_OK) return false;
+    lastError = nvs_set_u8(handle, KEY_PHASE, phase);
+    if (lastError == ESP_OK) lastError = nvs_commit(handle);
+    nvs_close(handle);
+    return lastError == ESP_OK;
+  }
+
+  // Marks the staged pair as usable. The pair is usable as soon as "ready" is set, so a restart
+  // before the progress marker is removed is harmless.
   inline bool commit() {
     nvs_handle_t handle;
     lastError = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
     if (lastError != ESP_OK) return false;
     lastError = nvs_set_u8(handle, KEY_READY, 1);
     if (lastError == ESP_OK) lastError = nvs_commit(handle);
+    if (lastError == ESP_OK) {
+      nvs_erase_key(handle, KEY_PHASE);
+      nvs_commit(handle);
+    }
     nvs_close(handle);
     return lastError == ESP_OK;
+  }
+
+  // Reads a pair that was staged but never marked usable (for example after a power loss during
+  // provisioning). Returns false if there is none or it is not valid.
+  inline bool loadStaged(String& cert, String& privateKey, uint8_t& phase) {
+    cert = "";
+    privateKey = "";
+    phase = 0;
+    nvs_handle_t handle;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) return false;
+    uint8_t ready = 0;
+    bool known = nvs_get_u8(handle, KEY_READY, &ready) == ESP_OK && ready == 0 &&
+                 nvs_get_u8(handle, KEY_PHASE, &phase) == ESP_OK;
+    String stagedCert;
+    String stagedKey;
+    bool ok = known && readString(handle, KEY_CERT, stagedCert) && readString(handle, KEY_PRIVATE, stagedKey);
+    nvs_close(handle);
+    if (!ok || !looksLikePem(stagedCert) || !looksLikePem(stagedKey)) return false;
+    cert = stagedCert;
+    privateKey = stagedKey;
+    return true;
   }
 
   inline bool save(const char* cert, const char* privateKey) {
