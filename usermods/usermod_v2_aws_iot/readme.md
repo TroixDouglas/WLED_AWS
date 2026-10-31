@@ -9,14 +9,18 @@ framework's `NetworkClientSecure` TLS client. MQTT/TLS operations run on a
 dedicated FreeRTOS task; WLED state updates are queued and applied from the
 main loop so network I/O does not block local control.
 
-The endpoint and Amazon Root CA are in
+The endpoint, Amazon Root CA and claim certificate are in
 `aws_iot_credentials.example.h`. Copy that file to the ignored local file
-`aws_iot_credentials.local.h`, then put a rotated device certificate and its
-matching private key in the local copy. The build prefers the local file when
-present and falls back to the example otherwise. The example contains only
-placeholders for the device certificate and key; never commit real device
-credentials. The private key previously shared for setup should be revoked and
-replaced before connecting this firmware to AWS.
+`aws_iot_credentials.local.h` and replace the placeholders with your own values
+(your IoT endpoint and the shared claim certificate and key). The build prefers
+the local file when present and falls back to the example otherwise. Never
+commit real credentials. The private key previously shared for setup should be
+revoked and replaced before connecting this firmware to AWS.
+
+A normal build contains no device private key: every light registers itself on
+first boot (see Provisioning). A development board that was set up by hand can
+keep a device certificate and key in the local file and build with
+`AWS_IOT_ALLOW_BUILTIN_CREDENTIALS`.
 
 ## Thing name and credential storage
 
@@ -26,20 +30,27 @@ shows the Thing name and whether the credentials are `stored` or `built-in`.
 
 At boot the usermod looks for a certificate and private key in NVS
 (namespace `awsiot`, see `aws_iot_credential_store.h`). If a complete, valid
-pair is stored it is used; otherwise the credentials compiled in from
-`aws_iot_credentials.local.h` are used. NVS is used instead of the filesystem
-because filesystem files can be read back through the web UI.
+pair is stored it is used. Otherwise the light provisions itself (see below);
+only a build with `AWS_IOT_ALLOW_BUILTIN_CREDENTIALS` falls back to the
+credentials compiled in from `aws_iot_credentials.local.h`. NVS is used instead
+of the filesystem because filesystem files can be read back through the web UI.
+
+Build flags:
+
+- `AWS_IOT_ALLOW_BUILTIN_CREDENTIALS`: compiles the device certificate and key
+  from the local file into the image and uses them when NVS holds no pair. For
+  development boards that were set up by hand; never use it for release builds.
 
 Developer-only build flags (never enable them in release builds):
 
-- `AWS_IOT_DEV_SEED_NVS`: copies the built-in credentials into NVS on the first
-  boot, to exercise the storage path.
+- `AWS_IOT_DEV_SEED_NVS` (needs `AWS_IOT_ALLOW_BUILTIN_CREDENTIALS`): copies the
+  built-in credentials into NVS on the first boot, to exercise the storage path.
 - `AWS_IOT_DEV_DEVICE_ID="<12 hex digits>"`: replaces the MAC in the Thing name,
   so a development board can use a different identity than its real Thing. It
   also stores credentials in its own NVS namespace (`d_<ID>`), ignores the
-  built-in credentials, and provisions the device (see below) when no stored
-  pair exists. Use a new ID to test provisioning again. It cannot be combined
-  with `AWS_IOT_DEV_SEED_NVS`.
+  built-in credentials, and provisions the device when no stored pair exists.
+  Use a new ID to test provisioning again. It cannot be combined with
+  `AWS_IOT_DEV_SEED_NVS`.
 - `AWS_IOT_DEV_SIMULATE_CRASH=1` or `=2` (with `AWS_IOT_DEV_DEVICE_ID`): stops provisioning
   as a power loss would, after the new pair is saved (1) or after AWS accepted the
   registration (2). Restart the board without the flag to exercise the recovery.
@@ -47,7 +58,7 @@ Developer-only build flags (never enable them in release builds):
   developer identity's stored data and stays idle for the boot, to free NVS space
   without touching the real device's credentials.
 
-## Provisioning (work in progress)
+## Provisioning
 
 `aws_iot_provisioner.h` implements AWS IoT fleet provisioning by claim: the
 device connects as `PeakLightsClaim_<ID>` with a shared claim certificate, asks
@@ -58,8 +69,9 @@ registered Thing whose key was lost. Add the claim pair to
 `aws_iot_credentials.local.h` (see the placeholders in
 `aws_iot_credentials.example.h`); never commit it.
 
-For now provisioning only runs in builds with `AWS_IOT_DEV_DEVICE_ID`. A failed
-registration leaves an unused certificate in AWS, so registration is retried at
+Provisioning runs whenever the light has no stored pair, except in builds with
+`AWS_IOT_ALLOW_BUILTIN_CREDENTIALS` (unless they also set `AWS_IOT_DEV_DEVICE_ID`),
+which keep using the built-in pair. A failed registration leaves an unused certificate in AWS, so registration is retried at
 most three times per boot. After a successful registration the device carries
 on as the new identity without rebooting.
 

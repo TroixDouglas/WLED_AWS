@@ -17,6 +17,9 @@
 #if defined(AWS_IOT_DEV_SEED_NVS) && defined(AWS_IOT_DEV_DEVICE_ID)
   #error "AWS_IOT_DEV_SEED_NVS copies the built-in credentials, which belong to the real device identity; do not combine it with AWS_IOT_DEV_DEVICE_ID."
 #endif
+#if defined(AWS_IOT_DEV_SEED_NVS) && !defined(AWS_IOT_ALLOW_BUILTIN_CREDENTIALS)
+  #error "AWS_IOT_DEV_SEED_NVS needs the built-in credentials, which are only compiled in with AWS_IOT_ALLOW_BUILTIN_CREDENTIALS."
+#endif
 #if defined(AWS_IOT_DEV_FORGET_STORED) && !defined(AWS_IOT_DEV_DEVICE_ID)
   #error "AWS_IOT_DEV_FORGET_STORED erases stored data and is only allowed together with AWS_IOT_DEV_DEVICE_ID, so it can never touch the real device's credentials."
 #endif
@@ -26,8 +29,12 @@ class AwsIotUsermod : public Usermod {
 private:
   static const char AWS_IOT_ENDPOINT[];
   static const char AWS_CERT_CA[];
+#ifdef AWS_IOT_ALLOW_BUILTIN_CREDENTIALS
+  // A device certificate and key compiled into the image. Only for development boards that were set up
+  // by hand: a release image must not contain a device private key.
   static const char AWS_CERT_CRT[];
   static const char AWS_CERT_PRIVATE[];
+#endif
   static const char AWS_CLAIM_CERT[];
   static const char AWS_CLAIM_PRIVATE[];
 
@@ -77,11 +84,11 @@ private:
   NetworkClientSecure secureClient;
   MQTTClient client{512};
   String clientId;
-  // Permanent credentials loaded from NVS; the active pointers fall back to the built-in pair
+  // Permanent credentials loaded from NVS (or provisioned); null until a pair is available
   String storedCert;
   String storedPrivateKey;
-  const char* activeCert = AWS_CERT_CRT;
-  const char* activePrivateKey = AWS_CERT_PRIVATE;
+  const char* activeCert = nullptr;
+  const char* activePrivateKey = nullptr;
   bool usingStoredCredentials = false;
   bool needsProvisioning = false;
   // -1 waiting for Wi-Fi, -2 talking to AWS, STATUS_RECOVERING, otherwise an AwsIotProvisioner::Result
@@ -343,7 +350,6 @@ private:
     return true;
   }
 
-#ifdef AWS_IOT_DEV_DEVICE_ID
   // Handles a pair left by an interrupted provisioning. Returns true if it turned out to be registered
   // and was adopted. A pair saved before the registration started is discarded; one that may have been
   // registered is tried several times before it is given up on.
@@ -427,12 +433,13 @@ private:
       vTaskDelay(pdMS_TO_TICKS(PROVISION_RETRY_DELAY_MS));
     }
   }
-#endif
 
   void mqttTask() {
-#ifdef AWS_IOT_DEV_DEVICE_ID
     if (needsProvisioning) provisionUntilDone();
-#endif
+    // Without a certificate there is nothing to connect with
+    if (activeCert == nullptr || activePrivateKey == nullptr) {
+      for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
+    }
     secureClient.setCACert(AWS_CERT_CA);
     secureClient.setCertificate(activeCert);
     secureClient.setPrivateKey(activePrivateKey);
@@ -572,6 +579,10 @@ public:
 #endif
 
     usingStoredCredentials = AwsIotCredentialStore::load(storedCert, storedPrivateKey);
+#ifdef AWS_IOT_ALLOW_BUILTIN_CREDENTIALS
+    activeCert = AWS_CERT_CRT;
+    activePrivateKey = AWS_CERT_PRIVATE;
+#endif
 #ifdef AWS_IOT_DEV_SEED_NVS
     // Developer builds only: copy the built-in credentials into NVS once to exercise the storage path
     if (!usingStoredCredentials && AwsIotCredentialStore::save(AWS_CERT_CRT, AWS_CERT_PRIVATE)) {
@@ -582,11 +593,12 @@ public:
       activeCert = storedCert.c_str();
       activePrivateKey = storedPrivateKey.c_str();
     }
-#ifdef AWS_IOT_DEV_DEVICE_ID
-    // The built-in credentials belong to the real device, so a developer identity must provision its own
+    // A device registers itself when it has no stored pair. The built-in pair (development boards only)
+    // belongs to the real device identity, so it replaces provisioning unless a developer identity is used.
+#if defined(AWS_IOT_DEV_DEVICE_ID) || !defined(AWS_IOT_ALLOW_BUILTIN_CREDENTIALS)
     needsProvisioning = !usingStoredCredentials;
 #endif
-    DEBUG_PRINTF("AWS IoT credentials: %s\n", usingStoredCredentials ? "stored" : "built-in");
+    DEBUG_PRINTF("AWS IoT credentials: %s\n", usingStoredCredentials ? "stored" : (needsProvisioning ? "none yet" : "built-in"));
 
     shadowUpdateTopic = F("$aws/things/");
     shadowUpdateTopic += clientId;
@@ -670,7 +682,6 @@ public:
       JsonArray nvs = user.createNestedArray(F("AWS IoT storage (NVS)"));
       nvs.add(nvsUsage);
     }
-#ifdef AWS_IOT_DEV_DEVICE_ID
     if (needsProvisioning) {
       JsonArray provisioning = user.createNestedArray(F("AWS IoT provisioning"));
       provisioning.add(provisioningStatusText());
@@ -679,16 +690,14 @@ public:
         detail.add(static_cast<const char*>(provisioningDetail));
       }
     }
-#endif
   }
 
-#ifdef AWS_IOT_DEV_DEVICE_ID
   const __FlashStringHelper* provisioningStatusText() const {
     switch (provisioningStatus) {
       case -1: return F("waiting for Wi-Fi");
       case -2: return F("talking to AWS");
       case STATUS_RECOVERING: return F("checking an interrupted setup");
-      case static_cast<int8_t>(AwsIotProvisioner::Result::Success): return F("registered, rebooting");
+      case static_cast<int8_t>(AwsIotProvisioner::Result::Success): return F("registered");
       case static_cast<int8_t>(AwsIotProvisioner::Result::NotConfigured): return F("claim credentials missing");
       case static_cast<int8_t>(AwsIotProvisioner::Result::ConnectFailed): return F("could not connect, retrying");
       case static_cast<int8_t>(AwsIotProvisioner::Result::SubscribeFailed): return F("subscribe failed, retrying");
@@ -702,6 +711,5 @@ public:
       default: return F("unknown");
     }
   }
-#endif
 };
 // AI: end

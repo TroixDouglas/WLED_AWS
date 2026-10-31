@@ -1,6 +1,7 @@
 #pragma once
 
-#define AWS_IOT_CREDENTIAL_ENDPOINT "aveyt76w1tg09-ats.iot.us-east-2.amazonaws.com"
+// Your account's AWS IoT data endpoint (AWS IoT Core > Connect > Domain configurations)
+#define AWS_IOT_CREDENTIAL_ENDPOINT "REPLACE_WITH_YOUR_ENDPOINT-ats.iot.REGION.amazonaws.com"
 
 #define AWS_IOT_CREDENTIAL_CA R"AWS_CA(-----BEGIN CERTIFICATE-----
 MIIDQTCCAimgAwIBAgITBmyfz5m/jAo54vB4ikPmljZbyjANBgkqhkiG9w0BAQsF
@@ -24,6 +25,9 @@ rqXRfboQnoZsG4q5WTP468SQvvG5
 -----END CERTIFICATE-----
 )AWS_CA"
 
+// Optional: a device certificate and key compiled into the image. Only used by builds with
+// AWS_IOT_ALLOW_BUILTIN_CREDENTIALS, for development boards that were set up by hand. Normal builds
+// register each light themselves and never contain a device private key.
 #define AWS_IOT_CREDENTIAL_CERTIFICATE R"AWS_CERT(-----BEGIN CERTIFICATE-----
 REPLACE_WITH_ROTATED_DEVICE_CERTIFICATE
 -----END CERTIFICATE-----
@@ -35,7 +39,7 @@ REPLACE_WITH_ROTATED_DEVICE_PRIVATE_KEY
 )AWS_KEY"
 
 // Shared claim certificate, used only to register a new device (fleet provisioning by claim).
-// Optional: builds that do not provision devices can leave these out of the local file.
+// Required: without it a light with no stored credentials cannot register itself.
 #define AWS_IOT_CREDENTIAL_CLAIM_CERTIFICATE R"AWS_CLAIM_CERT(-----BEGIN CERTIFICATE-----
 REPLACE_WITH_CLAIM_CERTIFICATE
 -----END CERTIFICATE-----
