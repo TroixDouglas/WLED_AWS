@@ -3,8 +3,7 @@
 v2 Usermod to automatically save settings
 to preset number AUTOSAVE_PRESET_NUM after a change to any of:
 
-* brightness (this includes switching on and off)
-* primary color
+* brightness
 * effect speed
 * effect intensity
 * mode (effect)
@@ -31,7 +30,6 @@ This file should be placed in the same directory as `platformio.ini`.
 * `AUTOSAVE_AFTER_SEC`          - define the delay time after the settings auto-saving routine should be executed
 * `AUTOSAVE_PRESET_NUM`         - define the preset number used by autosave usermod
 * `USERMOD_AUTO_SAVE_ON_BOOT`   - define if autosave should be enabled on boot
-* `AUTOSAVE_IGNORE_PRESETS`     - set to `false` to also save while a preset is active (default `true`). Without it, a state set by a preset (for example a schedule that switches the lights off) is not remembered across a power loss
 * `USERMOD_FOUR_LINE_DISPLAY`   - define this to have this the Four Line Display mod included wled00\usermods_list.cpp
                                     also tells this usermod that the display is available
                                     (see the Four Line Display usermod `readme.md` for more details)

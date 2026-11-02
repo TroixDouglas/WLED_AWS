@@ -38,7 +38,17 @@ private:
   static const char AWS_CLAIM_CERT[];
   static const char AWS_CLAIM_PRIVATE[];
 
+  // Failed connections back off from 10 s to 5 min; each attempt costs a TLS handshake (time and memory)
   static constexpr uint32_t RECONNECT_INTERVAL_MS = 10000;
+  static constexpr uint32_t MAX_RECONNECT_INTERVAL_MS = 300000;
+  // A TLS connection keeps two ~16.7 KB record buffers in internal RAM. Only try when they can be allocated,
+  // so a failed handshake does not fragment memory the light itself needs.
+  static constexpr size_t MIN_LARGEST_BLOCK_TO_CONNECT = 20 * 1024;
+  static constexpr size_t MIN_FREE_TO_CONNECT = 45 * 1024;
+  // WLED resets the light's effects and colour when its largest free block stays under ~14 KB for 15 s, so the
+  // cloud link is dropped first (it frees ~35 KB) and retried later
+  static constexpr size_t SHED_LARGEST_BLOCK = 15 * 1024;
+  static constexpr uint32_t SHED_AFTER_MS = 6000;
   // A failed registration leaves an unused certificate in AWS, so those attempts are capped per boot
   static constexpr uint32_t PROVISION_RETRY_DELAY_MS = 60000;
   static constexpr uint8_t MAX_REGISTRATION_ATTEMPTS = 3;
@@ -50,20 +60,22 @@ private:
   static constexpr size_t PAIRING_CODE_MIN_LEN = 8;   // must match the claim Lambda's accepted range
   static constexpr size_t PAIRING_CODE_MAX_LEN = 32;
   static constexpr char JSON_SECTION[] = "PeakLights";
-  static constexpr uint32_t MQTT_TASK_STACK_SIZE = 16384;
+  // Measured peak use is ~3.5 KB (TLS handshake included); the info page shows the unused part
+  static constexpr uint32_t MQTT_TASK_STACK_SIZE = 10240;
   static constexpr UBaseType_t MQTT_TASK_PRIORITY = 1;
   static constexpr BaseType_t MQTT_TASK_CORE = 0;
   static constexpr uint32_t MIN_SHADOW_UPDATE_INTERVAL_MS = 250;
   static constexpr size_t MAX_SHADOW_PAYLOAD_BYTES = 400; // MQTT client buffer is 512 bytes
-  // When true, the device's local state replaces Shadow "desired" after every (re)connect.
-  // Cloud commands issued while the device was offline are intentionally dropped.
-  static constexpr bool DEVICE_STATE_WINS_ON_RECONNECT = true;
+  // Every report also deletes the light keys from Shadow "desired", so the Shadow never keeps an old command
+  // that AWS would send again with the next one. Cloud commands issued while the light was offline are dropped
+  // when it reconnects: the light's own state wins.
 
+  // "on" and "bri" are independent: bri is the brightness level, also while the light is off
   struct StateSnapshot {
-    uint8_t brightness;
+    bool on;
+    uint8_t level;
     uint8_t color[3];
     uint8_t effect;
-    bool publishDesired;
   };
 
   struct ShadowDelta {
@@ -116,12 +128,19 @@ private:
   TaskHandle_t mqttTaskHandle = nullptr;
   unsigned long lastReconnectAttempt = 0;
   bool attemptedConnection = false;
+  uint32_t reconnectDelayMs = RECONNECT_INTERVAL_MS;
+  unsigned long lowMemorySince = 0;
+  // Read by the info page (web server task); written by the MQTT task
+  volatile uint8_t cloudStatus = 0;   // see cloudStatusText()
+  volatile uint32_t connectFailures = 0;
+  volatile uint32_t memoryDisconnects = 0;
+  volatile uint32_t lowestFreeHeap = UINT32_MAX;
+  // A delta was applied, so the next report must go out (and clear "desired") even if the state looks unchanged
+  bool forceReport = false;
   // MQTT task only
   unsigned long lastPublishMs = 0;
   bool hasPublishedState = false;
   StateSnapshot lastPublishedState = {};
-  // Main loop only: true while applyDelta triggers a state change
-  bool applyingDelta = false;
 
   static void mqttTaskEntry(void* context) {
     static_cast<AwsIotUsermod*>(context)->mqttTask();
@@ -130,8 +149,11 @@ private:
   void receiveDelta(String& topic, String& payload) {
     if (topic != shadowDeltaTopic || payload.length() > 512) return;
 
-    StaticJsonDocument<384> document;
-    DeserializationError error = deserializeJson(document, payload);
+    // Delta messages also carry a timestamp object for every field; only "state" is needed
+    StaticJsonDocument<64> filter;
+    filter["state"] = true;
+    StaticJsonDocument<512> document;
+    DeserializationError error = deserializeJson(document, payload, DeserializationOption::Filter(filter));
     if (error) {
       DEBUG_PRINTF("AWS IoT Shadow delta JSON parse failed: %s\n", error.c_str());
       return;
@@ -194,14 +216,15 @@ private:
 
     if (!update.onPresent && !update.brightnessPresent &&
         !update.colorPresent && !update.effectPresent) return;
+    forceReport = true;
     if (xQueueSend(deltaQueue, &update, 0) != pdPASS) {
       DEBUG_PRINTLN(F("AWS IoT Shadow delta queue is full; update dropped."));
     }
   }
 
   static void fillShadowState(JsonObject target, const StateSnapshot& snapshot) {
-    target["on"] = (snapshot.brightness != 0);
-    target["bri"] = snapshot.brightness;
+    target["on"] = snapshot.on;
+    target["bri"] = snapshot.level;
     JsonArray color = target.createNestedArray("col");
     color.add(snapshot.color[0]);
     color.add(snapshot.color[1]);
@@ -210,16 +233,20 @@ private:
   }
 
   static bool sameState(const StateSnapshot& a, const StateSnapshot& b) {
-    return a.brightness == b.brightness && a.effect == b.effect &&
+    return a.on == b.on && a.level == b.level && a.effect == b.effect &&
            a.color[0] == b.color[0] && a.color[1] == b.color[1] && a.color[2] == b.color[2];
   }
 
-  // Publishes "reported" and, when requested, an identical "desired" so AWS computes no delta.
+  // Publishes "reported" and deletes the light keys from "desired", so no old command stays behind
   bool reportCurrentState(const StateSnapshot& snapshot) {
-    StaticJsonDocument<320> document;
+    StaticJsonDocument<384> document;
     JsonObject state = document.createNestedObject("state");
     fillShadowState(state.createNestedObject("reported"), snapshot);
-    if (snapshot.publishDesired) fillShadowState(state.createNestedObject("desired"), snapshot);
+    JsonObject desired = state.createNestedObject("desired");
+    desired["on"] = nullptr;
+    desired["bri"] = nullptr;
+    desired["col"] = nullptr;
+    desired["effect"] = nullptr;
 
     if (document.overflowed()) {
       DEBUG_PRINTLN(F("AWS IoT Shadow JSON document overflowed; update skipped."));
@@ -237,9 +264,8 @@ private:
                    static_cast<unsigned>(payload.length()));
       return true;
     }
-    if (payload == lastReportedPayload) return true;
-    // A reported-only update for state that is already published adds nothing
-    if (!snapshot.publishDesired && hasPublishedState && sameState(snapshot, lastPublishedState)) {
+    if (!forceReport && (payload == lastReportedPayload ||
+                         (hasPublishedState && sameState(snapshot, lastPublishedState)))) {
       return true;
     }
     if (!client.publish(shadowUpdateTopic, payload)) {
@@ -250,6 +276,7 @@ private:
     lastReportedPayload = payload;
     lastPublishedState = snapshot;
     hasPublishedState = true;
+    forceReport = false;
     lastPublishMs = millis();
     return true;
   }
@@ -264,7 +291,19 @@ private:
     // that missed a claim or an unclaim while offline catches up as soon as it reconnects.
     pairingReportPending = pairingActive;
     claimReportPending = true;
-    if (!client.connect(clientId.c_str())) {
+    // The PEM text is only needed while the TLS handshake parses it, so it is read from NVS for each attempt
+    // and released afterwards (saves ~3.5 KB of RAM while connected)
+    if (usingStoredCredentials) {
+      if (!AwsIotCredentialStore::load(storedCert, storedPrivateKey)) return false;
+      secureClient.setCertificate(storedCert.c_str());
+      secureClient.setPrivateKey(storedPrivateKey.c_str());
+    }
+    bool connected = client.connect(clientId.c_str());
+    if (usingStoredCredentials) {
+      storedCert = String();
+      storedPrivateKey = String();
+    }
+    if (!connected) {
       DEBUG_PRINTLN(F("AWS IoT MQTT connection failed."));
       return false;
     }
@@ -275,8 +314,40 @@ private:
       return false;
     }
 
-    uint8_t connected = 1;
-    xQueueOverwrite(connectionQueue, &connected);
+    uint8_t connectedFlag = 1;
+    xQueueOverwrite(connectionQueue, &connectedFlag);
+    return true;
+  }
+
+  void noteMemory() {
+    uint32_t freeNow = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (freeNow < lowestFreeHeap) lowestFreeHeap = freeNow;
+  }
+
+  static size_t largestBlock() {
+    return heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  }
+
+  bool enoughMemoryToConnect() {
+    return largestBlock() >= MIN_LARGEST_BLOCK_TO_CONNECT &&
+           heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= MIN_FREE_TO_CONNECT;
+  }
+
+  // MQTT task only. Drops the cloud link before WLED's own low-memory handling resets the light.
+  bool shedIfMemoryLow() {
+    if (largestBlock() >= SHED_LARGEST_BLOCK) {
+      lowMemorySince = 0;
+      return false;
+    }
+    unsigned long now = millis();
+    if (lowMemorySince == 0) lowMemorySince = now == 0 ? 1 : now;
+    if (now - lowMemorySince < SHED_AFTER_MS) return false;
+    lowMemorySince = 0;
+    memoryDisconnects++;
+    client.disconnect();
+    reconnectDelayMs = MAX_RECONNECT_INTERVAL_MS;
+    lastReconnectAttempt = now;
+    attemptedConnection = true;
     return true;
   }
 
@@ -441,8 +512,13 @@ private:
       for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
     }
     secureClient.setCACert(AWS_CERT_CA);
-    secureClient.setCertificate(activeCert);
-    secureClient.setPrivateKey(activePrivateKey);
+    if (!usingStoredCredentials) {
+      secureClient.setCertificate(activeCert);
+      secureClient.setPrivateKey(activePrivateKey);
+    }
+    // Loaded again from NVS for each connection attempt
+    storedCert = String();
+    storedPrivateKey = String();
     secureClient.setTimeout(1000);
 
     client.setKeepAlive(60);
@@ -452,16 +528,27 @@ private:
     });
     client.begin(AWS_IOT_ENDPOINT, 8883, secureClient);
 
-    // Latest state not yet published; keeps "publishDesired" if newer snapshots replace it
+    // Latest state not yet published
     StateSnapshot pending = {};
     bool havePending = false;
+    unsigned long connectedAt = 0;
 
     for (;;) {
+      noteMemory();
       if (client.connected()) {
+        cloudStatus = 1;
+        // A connection that stays up for a minute resets the backoff
+        if (connectedAt != 0 && millis() - connectedAt > 60000) {
+          reconnectDelayMs = RECONNECT_INTERVAL_MS;
+          connectedAt = 0;
+        }
+        if (shedIfMemoryLow()) {
+          cloudStatus = 3;
+          continue;
+        }
         client.loop();
         StateSnapshot incoming;
         if (xQueueReceive(stateQueue, &incoming, 0) == pdPASS) {
-          if (havePending) incoming.publishDesired = incoming.publishDesired || pending.publishDesired;
           pending = incoming;
           havePending = true;
         }
@@ -476,56 +563,68 @@ private:
       }
 
       if (WiFi.status() != WL_CONNECTED) {
+        cloudStatus = 0;
         vTaskDelay(pdMS_TO_TICKS(250));
         continue;
       }
 
       unsigned long now = millis();
-      if (attemptedConnection && now - lastReconnectAttempt < RECONNECT_INTERVAL_MS) {
+      if (attemptedConnection && now - lastReconnectAttempt < reconnectDelayMs) {
+        if (cloudStatus != 3) cloudStatus = 2;
+        vTaskDelay(pdMS_TO_TICKS(250));
+        continue;
+      }
+      if (!enoughMemoryToConnect()) {
+        cloudStatus = 3;
+        lastReconnectAttempt = now;
+        attemptedConnection = true;
         vTaskDelay(pdMS_TO_TICKS(250));
         continue;
       }
 
-      if (connectToAws()) continue;
+      if (connectToAws()) {
+        connectedAt = millis();
+        if (connectedAt == 0) connectedAt = 1;
+        continue;
+      }
+      connectFailures++;
+      cloudStatus = 2;
+      reconnectDelayMs = std::min(reconnectDelayMs * 2, MAX_RECONNECT_INTERVAL_MS);
       vTaskDelay(pdMS_TO_TICKS(250));
     }
   }
 
-  // Local changes also publish "desired"; changes caused by applyDelta do not.
-  void queueCurrentState(bool forceDesired = false) {
+  // Called from the main loop and from the web server task; the queue holds only the newest snapshot
+  void queueCurrentState() {
     if (stateQueue == nullptr) return;
 
+    uint8_t level = bri != 0 ? bri : (briLast != 0 ? briLast : briS);
     StateSnapshot snapshot = {
-      static_cast<uint8_t>(bri),
+      bri != 0,
+      level,
       {static_cast<uint8_t>(colPri[0]),
        static_cast<uint8_t>(colPri[1]),
        static_cast<uint8_t>(colPri[2])},
-      static_cast<uint8_t>(effectCurrent),
-      forceDesired || !applyingDelta
+      static_cast<uint8_t>(effectCurrent)
     };
-
-    // Don't lose a pending "desired" request when a newer snapshot replaces it
-    StateSnapshot queued;
-    if (!snapshot.publishDesired && xQueuePeek(stateQueue, &queued, 0) == pdPASS) {
-      snapshot.publishDesired = queued.publishDesired;
-    }
     xQueueOverwrite(stateQueue, &snapshot);
   }
 
+  // "on":false always wins. Otherwise "bri" sets the brightness level and turns the light on, like WLED's own
+  // JSON API ("bri":0 alone still means off, for older callers).
   void applyDelta(const ShadowDelta& update) {
     bool changed = false;
-    if (update.onPresent) {
-      uint8_t requestedBrightness = update.on
-          ? (bri != 0 ? bri : (briLast ? briLast : briS))
-          : 0;
-      if (bri != requestedBrightness) {
-        bri = requestedBrightness;
-        changed = true;
-      }
+    uint8_t target = bri;
+    if (update.onPresent && !update.on) {
+      target = 0;
+    } else if (update.onPresent) {
+      uint8_t level = update.brightnessPresent ? update.brightness : 0;
+      target = level != 0 ? level : (bri != 0 ? bri : (briLast != 0 ? briLast : briS));
+    } else if (update.brightnessPresent) {
+      target = update.brightness;
     }
-
-    if (update.brightnessPresent && bri != update.brightness) {
-      bri = update.brightness;
+    if (target != bri) {
+      bri = target;
       changed = true;
     }
 
@@ -542,11 +641,9 @@ private:
       changed = true;
     }
 
-    if (changed) {
-      applyingDelta = true;
-      colorUpdated(CALL_MODE_WS_SEND);
-      applyingDelta = false;
-    }
+    if (changed) colorUpdated(CALL_MODE_WS_SEND);
+    // Always report back: the report also deletes the applied command from "desired"
+    queueCurrentState();
   }
 
   void deleteQueues() {
@@ -632,7 +729,7 @@ public:
 
     uint8_t connected = 0;
     if (xQueueReceive(connectionQueue, &connected, 0) == pdPASS) {
-      queueCurrentState(DEVICE_STATE_WINS_ON_RECONNECT);
+      queueCurrentState();
     }
 
     ShadowDelta update;
@@ -682,6 +779,26 @@ public:
       JsonArray nvs = user.createNestedArray(F("AWS IoT storage (NVS)"));
       nvs.add(nvsUsage);
     }
+    JsonArray cloud = user.createNestedArray(F("Cloud connection"));
+    cloud.add(cloudStatusText());
+    JsonArray memory = user.createNestedArray(F("Memory KB (free / largest / lowest)"));
+    char memoryText[40];
+    snprintf(memoryText, sizeof(memoryText), "%u / %u / %u",
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
+             static_cast<unsigned>(largestBlock() / 1024),
+             static_cast<unsigned>(lowestFreeHeap == UINT32_MAX ? 0 : lowestFreeHeap / 1024));
+    memory.add(String(memoryText));  // copied: memoryText goes out of scope before the JSON is sent
+    if (mqttTaskHandle != nullptr) {
+      JsonArray stack = user.createNestedArray(F("Cloud task stack unused (bytes)"));
+      stack.add(static_cast<unsigned>(uxTaskGetStackHighWaterMark(mqttTaskHandle)));
+    }
+    if (connectFailures > 0 || memoryDisconnects > 0) {
+      JsonArray failures = user.createNestedArray(F("Cloud failures (connect / low memory)"));
+      char failureText[24];
+      snprintf(failureText, sizeof(failureText), "%u / %u", static_cast<unsigned>(connectFailures),
+               static_cast<unsigned>(memoryDisconnects));
+      failures.add(String(failureText));
+    }
     if (needsProvisioning) {
       JsonArray provisioning = user.createNestedArray(F("AWS IoT provisioning"));
       provisioning.add(provisioningStatusText());
@@ -689,6 +806,15 @@ public:
         JsonArray detail = user.createNestedArray(F("AWS IoT provisioning detail"));
         detail.add(static_cast<const char*>(provisioningDetail));
       }
+    }
+  }
+
+  const __FlashStringHelper* cloudStatusText() const {
+    switch (cloudStatus) {
+      case 1: return F("connected");
+      case 2: return F("reconnecting");
+      case 3: return F("paused: low memory");
+      default: return F("waiting for Wi-Fi");
     }
   }
 
