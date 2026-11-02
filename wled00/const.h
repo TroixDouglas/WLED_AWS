@@ -654,6 +654,7 @@ static_assert(WLED_MAX_BUSSES <= 32, "WLED_MAX_BUSSES exceeds hard limit");
 #define TOUCH_THRESHOLD 32 // limit to recognize a touch, higher value means more sensitive
 
 // Size of buffer for API JSON object (increase for more segments)
+#ifndef JSON_BUFFER_SIZE
 #ifdef ESP8266
   #define JSON_BUFFER_SIZE 10240
 #else
@@ -662,6 +663,7 @@ static_assert(WLED_MAX_BUSSES <= 32, "WLED_MAX_BUSSES exceeds hard limit");
   #else
     #define JSON_BUFFER_SIZE 32767
   #endif
+#endif
 #endif
 
 // minimum heap size required to process web requests: try to keep free heap above this value

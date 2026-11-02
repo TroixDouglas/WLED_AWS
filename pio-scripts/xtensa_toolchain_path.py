@@ -3,10 +3,10 @@ Import("env")
 from pathlib import Path
 
 toolchain_dir = Path(env.PioPlatform().get_package_dir("toolchain-xtensa-esp-elf"))
-compiler_dir = toolchain_dir / "xtensa-esp-elf" / "bin"
-expected_compiler = compiler_dir / "xtensa-esp32-elf-g++"
+candidates = [toolchain_dir / "bin", toolchain_dir / "xtensa-esp-elf" / "bin"]
+compiler_dir = next((d for d in candidates if (d / "xtensa-esp32-elf-g++").is_file()), None)
 
-if not expected_compiler.is_file():
-  raise RuntimeError(f"Xtensa compiler not found at {expected_compiler}")
+if compiler_dir is None:
+  raise RuntimeError(f"Xtensa compiler not found in {toolchain_dir}")
 
 env.PrependENVPath("PATH", str(compiler_dir))
