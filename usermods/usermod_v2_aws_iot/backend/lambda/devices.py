@@ -19,6 +19,8 @@ MAX_UNCLAIM_ROWS = 99
 MAC_RE = re.compile(r"^[0-9A-F]{12}$")
 USER_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 STATE_KEYS = ("on", "bri", "col", "effect")
+# Only home-network addresses are passed on to the app
+PRIVATE_IP_RE = re.compile(r"^(10\.\d{1,3}|192\.168|172\.(1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}$")
 # No 0/O/1/I so codes are easy to read aloud and type
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 CODE_LENGTH = 10
@@ -162,7 +164,17 @@ def get_state(device_id):
             return respond(200, {"state": {}})
         raise
     reported = shadow.get("state", {}).get("reported", {})
-    return respond(200, {"state": {k: reported[k] for k in STATE_KEYS if k in reported}})
+    body = {"state": {k: reported[k] for k in STATE_KEYS if k in reported}}
+    # Lights report at least every 5 minutes (firmware with the heartbeat also reports "ip"), so the age of the
+    # newest report tells the app whether the light is online. Both values come from AWS, so phone clocks do not matter.
+    times = [meta.get("timestamp") for meta in shadow.get("metadata", {}).get("reported", {}).values()
+             if isinstance(meta, dict) and isinstance(meta.get("timestamp"), int)]
+    if times and isinstance(shadow.get("timestamp"), int):
+        body["lastSeenSeconds"] = max(0, shadow["timestamp"] - max(times))
+    ip = reported.get("ip")
+    if isinstance(ip, str) and PRIVATE_IP_RE.match(ip):
+        body["localIp"] = ip
+    return respond(200, body)
 
 
 def set_state(device_id, raw_body):

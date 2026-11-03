@@ -33,6 +33,18 @@ without 30 minutes of healthy running, it stops restarting so a light can never 
 deletes settings. The info page shows `Watchdog restarts` when any have happened, and the longest main loop
 pause seen since boot.
 
+## Wi-Fi watchdog
+
+Some lights never joined Wi-Fi after a real power cut, although the saved network was correct and a restart
+fixed it at once. When Wi-Fi is configured but the light has been offline for 3 minutes, it restarts (the
+last state is restored). If it is still offline, the next wait doubles, up to 60 minutes, so a light whose
+router is really gone does not restart every few minutes. The wait goes back to 3 minutes after 10 minutes
+online. It never restarts while someone is connected to the light's own setup network (WLED-AP) or during a
+firmware update, and never deletes settings.
+
+The info page shows `Wi-Fi drops (count / last reason)` (the ESP-IDF disconnect reason code) and, when any
+have happened, `Restarted to rejoin Wi-Fi (times / reason)`. The counters survive the restart.
+
 ## Settings
 
-Usermod settings page, section "Peak resilience": `rememberState` and `loopWatchdog` (both on by default).
+Usermod settings page, section "Peak resilience": `rememberState`, `loopWatchdog` and `wifiWatchdog` (all on by default).
