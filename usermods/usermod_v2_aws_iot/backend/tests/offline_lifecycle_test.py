@@ -94,6 +94,12 @@ class FakeShadow:
     def __init__(self):
         self.updates = []
         self.fail = False
+        self.document = None
+
+    def get_thing_shadow(self, thingName):
+        if self.document is None:
+            raise ClientError("ResourceNotFoundException")
+        return {"payload": types.SimpleNamespace(read=lambda: json.dumps(self.document).encode())}
 
     def update_thing_shadow(self, thingName, payload):
         if self.fail:
@@ -197,6 +203,22 @@ status, body = call(UNCLAIM, OWNER_D)
 check("unclaim still succeeds when the light cannot be notified", (status, body.get("lightNotified")), (200, False))
 check("and records are removed", call(STATE, OWNER_D, {"on": True})[0], 404)
 shadow.fail = False
+
+GET_STATE = "GET /devices/{deviceId}/state"
+claim(OWNER_A)
+shadow.document = {"timestamp": 1000,
+                   "state": {"reported": {"on": True, "bri": 90, "col": [1, 2, 3], "effect": 0, "ip": "192.168.0.123",
+                                          "claimed": True}},
+                   "metadata": {"reported": {"on": {"timestamp": 700}, "bri": {"timestamp": 940},
+                                             "ip": {"timestamp": 940}}}}
+status, body = call(GET_STATE, OWNER_A)
+check("state reports how long ago the light was heard from", (status, body.get("lastSeenSeconds")), (200, 60))
+check("state passes on the light's home address", body.get("localIp"), "192.168.0.123")
+check("state keeps only the light keys", sorted(body["state"]), ["bri", "col", "effect", "on"])
+shadow.document["state"]["reported"]["ip"] = "8.8.8.8"
+check("a public address is never passed on", "localIp" in call(GET_STATE, OWNER_A)[1], False)
+shadow.document = None
+check("a light that never reported has no age", call(GET_STATE, OWNER_A)[1], {"state": {}})
 print("ALL_PASS" if all(results) else "SOME_FAILED")
 sys.exit(0 if all(results) else 1)
 # AI: end

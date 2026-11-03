@@ -65,6 +65,8 @@ private:
   static constexpr UBaseType_t MQTT_TASK_PRIORITY = 1;
   static constexpr BaseType_t MQTT_TASK_CORE = 0;
   static constexpr uint32_t MIN_SHADOW_UPDATE_INTERVAL_MS = 250;
+  // The light reports at least this often, so the app can tell a light that lost power or Wi-Fi from a quiet one
+  static constexpr uint32_t HEARTBEAT_INTERVAL_MS = 300000;
   static constexpr size_t MAX_SHADOW_PAYLOAD_BYTES = 400; // MQTT client buffer is 512 bytes
   // Every report also deletes the light keys from Shadow "desired", so the Shadow never keeps an old command
   // that AWS would send again with the next one. Cloud commands issued while the light was offline are dropped
@@ -237,11 +239,17 @@ private:
            a.color[0] == b.color[0] && a.color[1] == b.color[1] && a.color[2] == b.color[2];
   }
 
-  // Publishes "reported" and deletes the light keys from "desired", so no old command stays behind
+  // Publishes "reported" and deletes the light keys from "desired", so no old command stays behind. The light's
+  // home-network address goes along, so the app can find the light at home after the router gave it a new one.
   bool reportCurrentState(const StateSnapshot& snapshot) {
-    StaticJsonDocument<384> document;
+    StaticJsonDocument<448> document;
     JsonObject state = document.createNestedObject("state");
-    fillShadowState(state.createNestedObject("reported"), snapshot);
+    JsonObject reported = state.createNestedObject("reported");
+    fillShadowState(reported, snapshot);
+    char ip[16];
+    IPAddress local = WiFi.localIP();
+    snprintf(ip, sizeof(ip), "%u.%u.%u.%u", local[0], local[1], local[2], local[3]);
+    reported["ip"] = ip;
     JsonObject desired = state.createNestedObject("desired");
     desired["on"] = nullptr;
     desired["bri"] = nullptr;
@@ -551,6 +559,12 @@ private:
         if (xQueueReceive(stateQueue, &incoming, 0) == pdPASS) {
           pending = incoming;
           havePending = true;
+        }
+        // Heartbeat: re-report the current state now and then, which also refreshes the Shadow's timestamps
+        if (!havePending && hasPublishedState && millis() - lastPublishMs >= HEARTBEAT_INTERVAL_MS) {
+          pending = lastPublishedState;
+          havePending = true;
+          forceReport = true;
         }
         if (havePending &&
             (!hasPublishedState || millis() - lastPublishMs >= MIN_SHADOW_UPDATE_INTERVAL_MS)) {

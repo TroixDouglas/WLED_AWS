@@ -5,6 +5,7 @@
 #endif
 
 #include <esp_log.h>
+#include <esp_wifi.h>
 #include <atomic>
 #include "peak_resilience_store.h"
 
@@ -16,11 +17,30 @@
 //     second, and writing them to the serial port blocks the CPU for ~5 ms each, making the light sluggish and
 //     unreachable on the network. It is not a fault: the strip keeps working.
 //  3. Restarts the light if WLED's main loop hangs. It never deletes settings.
+//  4. Restarts the light if it has Wi-Fi settings but cannot rejoin the network. After some power-ups the light
+//     never joined Wi-Fi (seen in the field), although WLED tore the Wi-Fi driver down and retried every 18 s;
+//     a restart always fixed it. Restarts are spaced further apart each time, and the reason is kept for the info page.
 
 namespace {
   // Last time WLED's main loop ran this usermod; written by the main loop, read by the watchdog task
   std::atomic<uint32_t> loopHeartbeatMs{0};
   std::atomic<uint32_t> longestGapMs{0};
+
+  // Wi-Fi diagnostics, written by the Wi-Fi event task
+  std::atomic<uint8_t> lastDisconnectReason{0};
+  std::atomic<uint16_t> disconnects{0};
+
+  // Survive a software restart (not a power cut), so the info page can show why the light restarted
+  RTC_NOINIT_ATTR uint32_t rtcMagic;
+  RTC_NOINIT_ATTR uint8_t rtcOfflineRestarts;  // consecutive restarts because Wi-Fi did not come back
+  RTC_NOINIT_ATTR uint8_t rtcReasonBeforeRestart;
+  constexpr uint32_t RTC_MAGIC = 0x50454b31;    // "PEK1"
+
+  void onWiFiEvent(arduino_event_id_t event, arduino_event_info_t info) {
+    if (event != ARDUINO_EVENT_WIFI_STA_DISCONNECTED) return;
+    lastDisconnectReason.store(info.wifi_sta_disconnected.reason);
+    disconnects.fetch_add(1);
+  }
 }
 
 class PeakResilienceUsermod : public Usermod {
@@ -35,11 +55,17 @@ class PeakResilienceUsermod : public Usermod {
     // Restarts stop after this many in a row without a healthy period, so a light can never restart forever
     static constexpr uint8_t MAX_CONSECUTIVE_RESTARTS = 3;
     static constexpr uint32_t HEALTHY_AFTER_MS = 1800000;
+    // Offline restarts: the first after 3 minutes, then doubling up to once an hour
+    static constexpr uint32_t OFFLINE_FIRST_RESTART_MS = 180000;
+    static constexpr uint32_t OFFLINE_MAX_RESTART_MS = 3600000;
+    // Staying connected this long resets the spacing
+    static constexpr uint32_t ONLINE_STABLE_MS = 600000;
 
     static const char _name[];
 
     bool rememberState = true;
     bool loopWatchdog = true;
+    bool wifiWatchdog = true;
     bool restored = false;
 
     PeakResilienceStore::SavedState known = {};
@@ -49,6 +75,10 @@ class PeakResilienceUsermod : public Usermod {
     unsigned long saveBlockedUntil = 0;
 
     TaskHandle_t watchdogTask = nullptr;
+    unsigned long offlineSince = 0;
+    unsigned long onlineSince = 0;
+    uint8_t restartedForWiFi = 0;  // how many offline restarts happened just before this boot
+    uint8_t reasonBeforeRestart = 0;
     uint8_t consecutiveRestarts = 0;
     bool healthyMarked = false;
 
@@ -116,8 +146,49 @@ class PeakResilienceUsermod : public Usermod {
       }
     }
 
+    static bool apHasClients() {
+      if (!apActive) return false;
+      wifi_sta_list_t stations;
+      return esp_wifi_ap_get_sta_list(&stations) == ESP_OK && stations.num > 0;
+    }
+
+    uint32_t offlineRestartAfterMs() const {
+      uint32_t wait = OFFLINE_FIRST_RESTART_MS;
+      for (uint8_t i = 0; i < rtcOfflineRestarts && wait < OFFLINE_MAX_RESTART_MS; i++) wait *= 2;
+      return wait < OFFLINE_MAX_RESTART_MS ? wait : OFFLINE_MAX_RESTART_MS;
+    }
+
+    void watchWiFi(unsigned long now) {
+      if (WLED_CONNECTED) {
+        offlineSince = 0;
+        if (onlineSince == 0) onlineSince = now == 0 ? 1 : now;
+        if (rtcOfflineRestarts > 0 && now - onlineSince > ONLINE_STABLE_MS) rtcOfflineRestarts = 0;
+        return;
+      }
+      onlineSince = 0;
+      // Not configured yet, or someone is on the setup network: leave the light alone
+      if (!WLED_WIFI_CONFIGURED || apHasClients() || Update.isRunning()) {
+        offlineSince = 0;
+        return;
+      }
+      if (offlineSince == 0) offlineSince = now == 0 ? 1 : now;
+      if (now - offlineSince < offlineRestartAfterMs()) return;
+      if (rtcOfflineRestarts < 255) rtcOfflineRestarts++;
+      rtcReasonBeforeRestart = lastDisconnectReason.load();
+      ESP.restart();
+    }
+
   public:
     void setup() override {
+      if (rtcMagic != RTC_MAGIC) {  // power-up: RTC memory holds random data
+        rtcMagic = RTC_MAGIC;
+        rtcOfflineRestarts = 0;
+        rtcReasonBeforeRestart = 0;
+      }
+      restartedForWiFi = rtcOfflineRestarts;
+      reasonBeforeRestart = rtcReasonBeforeRestart;
+      WiFi.onEvent(onWiFiEvent);
+
       // Busy checks on a long strip are not faults; see the comment at the top of this file
       esp_log_level_set("rmt", ESP_LOG_NONE);
 
@@ -140,6 +211,7 @@ class PeakResilienceUsermod : public Usermod {
         if (consecutiveRestarts > 0) PeakResilienceStore::setConsecutiveRestarts(0);
       }
       if (rememberState) watchState(now);
+      if (wifiWatchdog) watchWiFi(now);
     }
 
     void addToJsonInfo(JsonObject& root) override {
@@ -154,12 +226,25 @@ class PeakResilienceUsermod : public Usermod {
       }
       JsonArray gap = user.createNestedArray(F("Longest main loop pause (ms)"));
       gap.add(longestGapMs.load());
+      JsonArray wifi = user.createNestedArray(F("Wi-Fi drops (count / last reason)"));
+      char wifiText[24];
+      snprintf(wifiText, sizeof(wifiText), "%u / %u", static_cast<unsigned>(disconnects.load()),
+               static_cast<unsigned>(lastDisconnectReason.load()));
+      wifi.add(String(wifiText));
+      if (restartedForWiFi > 0) {
+        JsonArray restarted = user.createNestedArray(F("Restarted to rejoin Wi-Fi (times / reason)"));
+        char restartText[24];
+        snprintf(restartText, sizeof(restartText), "%u / %u", static_cast<unsigned>(restartedForWiFi),
+                 static_cast<unsigned>(reasonBeforeRestart));
+        restarted.add(String(restartText));
+      }
     }
 
     void addToConfig(JsonObject& root) override {
       JsonObject top = root.createNestedObject(FPSTR(_name));
       top[F("rememberState")] = rememberState;
       top[F("loopWatchdog")] = loopWatchdog;
+      top[F("wifiWatchdog")] = wifiWatchdog;
     }
 
     bool readFromConfig(JsonObject& root) override {
@@ -167,6 +252,7 @@ class PeakResilienceUsermod : public Usermod {
       bool configComplete = !top.isNull();
       configComplete &= getJsonValue(top[F("rememberState")], rememberState, true);
       configComplete &= getJsonValue(top[F("loopWatchdog")], loopWatchdog, true);
+      configComplete &= getJsonValue(top[F("wifiWatchdog")], wifiWatchdog, true);
       return configComplete;
     }
 };
